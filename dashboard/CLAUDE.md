@@ -20,9 +20,12 @@ branch `dashboard-app-delete` and is not part of this release. Built from
   create), `app_status` and `platform` (owner may read). Nobody else, signed
   in or not, can read or write them.
 - `runport-ops` project (only the worker and the Mac can open it): the pinned
-  app list `apps`, `app_locks` (one action per app at a time),
-  `request_claims` (each request runs once), `used_proofs`, `app_state`
-  (the deployment a pause stopped).
+  app list `apps`, `app_locks` (one action per app at a time; renewed every
+  20 s, released only by its holder; an expired lock is taken over through
+  one atomically created takeover row), `request_claims` (each request runs
+  once; a claim older than a minute on a still-queued request closes it as
+  not run), `used_proofs`, `app_state` (an app paused by the dashboard and
+  the deployment that served; removed once the app serves again).
 
 `test/public-boundary.test.ts` fails if public code calls Railway, holds any
 Appwrite key, reads a worker credential, imports worker modules, or if the
@@ -32,9 +35,11 @@ worker has delete code.
 
 Only verified emails in `DASHBOARD_OWNER_EMAILS` (`lib/owner-rules.ts`). Sign
 in by email code through Appwrite's public endpoints; the allowlist is checked
-before a code is sent. Deploy makes the owner's account up front and caps the
-project at one account, so a code request for any other address is refused
-and creates nothing.
+before a code is sent. Deploy turns every sign-in method off on a new project
+(and whenever the owner is missing), makes the owner's account, caps the
+project at one account, and only then turns email codes on. A code request
+for any other address is refused and creates nothing; a direct code request
+for the owner's own address only ever reaches the owner.
 
 An action is a row in `requests`. Its `sealed` field holds, encrypted to the
 worker's public key (`lib/ops/sealed.ts`), a 15-minute Appwrite JWT made from
@@ -45,9 +50,14 @@ and the owner list, and records the proof in `used_proofs`, so each works
 once. Known limit: someone controlling the running public code while the
 owner uses it sees the owner's session.
 
-The browser follows a request until the worker reports done or failed. It
-only says "Nothing was changed" when a request was never picked up within 3
-minutes, which the worker also refuses (requests older than 2 minutes).
+The worker refuses a request older than 2 minutes when it first sees it,
+and checks again right before acting (after the proof, the JWT check, the
+move to "running" and taking the app lock) that it is at most 2.5 minutes
+old. The browser follows a request until the worker reports done, failed or
+refused, keeps waiting through failed status checks, and only says "Nothing
+was changed" for a request still queued after 4 minutes. A request left
+"running" by a worker that stopped (no update for a minute, no live app
+lock) is closed by a recovery pass from Railway's view of the app.
 
 ## Which apps the worker may touch
 
@@ -57,10 +67,13 @@ from one registry file. The worker re-checks the pins against Railway
 
 ## Pause and resume (lib/ops/hosting.ts, lib/worker/ops.ts)
 
-Pause saves the serving deployment first, then cancels builds, stops serving
-deployments and removes a sleeping one, and re-checks. It works when an older
-version is serving while a newer one builds. Resume redeploys exactly the
-saved deployment. Both run under the app lock.
+Pause saves the serving deployment before anything is stopped, and again
+whenever a different one appears serving (a build that finished while being
+cancelled), then cancels builds, stops serving deployments, removes a
+sleeping one, and re-checks. A paused app with a newer failed deploy still
+shows Paused. Resume refuses while another version is starting, redeploys
+exactly the saved deployment, and clears the record only once it serves.
+Both run under the app lock.
 
 ## Deploy and test
 
@@ -73,7 +86,10 @@ saved deployment. Both run under the app lock.
 - Live tests only in a testbed, never against the real dashboard:
   `bun src/dashboard-testbed.ts create <new dir>` makes its own Railway
   project (web, worker, a mail sink that cannot deliver), its own Appwrite
-  projects and a throwaway fixture app with a fixture-only registry. Deploy
+  projects and a throwaway fixture app with a fixture-only registry. The
+  testbed worker gets `RAILWAY_TEST_PROJECTS` (the fixture's project id):
+  it then reaches only that project, by id, and shows recorded cost and
+  backup values (`lib/worker/source.ts`); any other Railway call throws. Deploy
   into it with `bun src/deploy-dashboard.ts --pins <dir>/testbed.deploy.json`,
   check sign-up refusal with `otp-check <dir>`, and remove it with
   `remove <dir>` (removes only what it recorded making).
