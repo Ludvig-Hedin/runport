@@ -20,28 +20,19 @@ export async function railwayApi<T>(query: string, variables: object): Promise<T
   return body.data;
 }
 
-/** Railway now and then refuses a new project for a moment. Try again a few
- * times, first checking that the refused attempt did not create it anyway. */
+/** Railway now and then refuses a new project for a moment: try again a few times. */
 export async function createRailwayProject(name: string, workspaceId: string): Promise<{ id: string; environmentId: string }> {
   type Created = { id: string; environments: { edges: { node: { id: string; name: string } }[] } };
-  const production = (p: Created) => ({ id: p.id, environmentId: p.environments.edges.find((e) => e.node.name === "production")!.node.id });
   for (let attempt = 1; ; attempt++) {
     try {
       const r = await railwayApi<{ projectCreate: Created }>(
         "mutation($i: ProjectCreateInput!) { projectCreate(input: $i) { id environments { edges { node { id name } } } } }",
         { i: { name, workspaceId } },
       );
-      return production(r.projectCreate);
+      return { id: r.projectCreate.id, environmentId: r.projectCreate.environments.edges.find((e) => e.node.name === "production")!.node.id };
     } catch (error) {
       if (attempt >= 6) throw error;
       await Bun.sleep(15_000);
-      const list = await railwayApi<{ workspace: { projects: { edges: { node: Created & { name: string } }[] } } }>(
-        "query($w: String!) { workspace(workspaceId: $w) { projects { edges { node { id name environments { edges { node { id name } } } } } } } }",
-        { w: workspaceId },
-      ).catch(() => null);
-      const made = list?.workspace.projects.edges.filter((e) => e.node.name === name) ?? [];
-      if (made.length === 1) return production(made[0]!.node);
-      if (made.length > 1) throw new Error(`More than one Railway project is named ${name}.`);
     }
   }
 }

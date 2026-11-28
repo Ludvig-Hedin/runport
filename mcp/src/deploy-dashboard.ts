@@ -34,6 +34,8 @@ type DeployPins = {
   domain: string; port: string;
   /** Testbed only: isolated everything. */
   test?: boolean; keychainPrefix?: string; ownerEmail?: string; registryFile?: string;
+  /** Testbed only: the only Railway projects its worker may reach (the fixture's). */
+  testRailwayProjectIds?: string[];
 };
 const pinsArg = process.argv.indexOf("--pins");
 const pinsFile = pinsArg > 0 ? resolve(process.argv[pinsArg + 1]!) : resolve(folder, "runport.deploy.json");
@@ -42,10 +44,10 @@ for (const k of ["workspaceId", "projectId", "projectName", "environmentId", "se
   if (!pins[k]) throw new Error(`${pinsFile} is missing ${k}. Nothing was changed.`);
 }
 const test = pins.test === true;
-if (test && (!pins.keychainPrefix?.startsWith("dtest-") || !pins.ownerEmail?.endsWith("@example.invalid") || !pins.registryFile)) {
-  throw new Error("A testbed pins file needs its own keychainPrefix, an example.invalid owner and a fixture-only registry. Nothing was changed.");
+if (test && (!pins.keychainPrefix?.startsWith("dtest-") || !pins.ownerEmail?.endsWith("@example.invalid") || !pins.registryFile || !pins.testRailwayProjectIds?.length)) {
+  throw new Error("A testbed pins file needs its own keychainPrefix, an example.invalid owner, a fixture-only registry and the fixture's Railway project. Nothing was changed.");
 }
-if (!test && pins.keychainPrefix) throw new Error("Production pins may not set a keychain prefix. Nothing was changed.");
+if (!test && (pins.keychainPrefix || pins.testRailwayProjectIds)) throw new Error("Production pins may not set testbed fields. Nothing was changed.");
 const prefix = pins.keychainPrefix ?? "";
 const item = (name: string) => `${prefix}${name}`;
 const keychain = (account: string) => readSecret(account, "runport-prod").catch(() => null);
@@ -61,6 +63,10 @@ if (!p || p.name !== pins.projectName || p.workspaceId !== pins.workspaceId) thr
 if (!p.environments.edges.some((e) => e.node.id === pins.environmentId && e.node.name === "production")) throw new Error("The pinned environment does not match. Nothing was changed.");
 if (!p.services.edges.some((s) => s.node.id === pins.serviceId && s.node.name === "web")) throw new Error("The pinned web service does not match. Nothing was changed.");
 if (!p.services.edges.some((s) => s.node.id === pins.workerServiceId && s.node.name === pins.workerServiceName)) throw new Error("The pinned worker service does not match. Nothing was changed.");
+for (const id of pins.testRailwayProjectIds ?? []) {
+  const f = (await railwayApi<{ project: { name: string; workspaceId: string } | null }>("query($id: String!) { project(id: $id) { name workspaceId } }", { id })).project;
+  if (!f || !/^dfx-[0-9a-f]{8}-app$/.test(f.name) || f.workspaceId !== pins.workspaceId) throw new Error("A testbed may only reach its own fixture project. Nothing was changed.");
+}
 if (!test && !(await keychain("cloudflare-dns-token"))) throw new Error("No Cloudflare DNS token in Keychain runport-prod. Nothing was changed.");
 console.log("railway targets checked");
 
@@ -81,15 +87,36 @@ try {
   const FULL = ["users.read", "users.write", "databases.read", "databases.write", "tables.read", "tables.write", "columns.read", "columns.write", "indexes.read", "indexes.write", "rows.read", "rows.write"];
   const makeKey = (project: string, name: string, scopes: string[]) =>
     consoleCall<{ secret: string }>("POST", `/projects/${project}/keys`, { keyId: "unique()", name, scopes, expire: null }).then((k) => k.secret);
+  const AUTH_METHODS = ["email-otp", "email-password", "magic-url", "anonymous", "invites", "phone"];
+  const setAuth = async (project: string, enabled: Record<string, boolean>) => {
+    for (const [method, on] of Object.entries(enabled)) await consoleCall("PATCH", `/projects/${project}/auth/${method}`, { enabled: on });
+  };
+  type Key = { $id: string; name: string; secret: string };
+  const keysOf = async (project: string) => (await consoleCall<{ keys: Key[] }>("GET", `/projects/${project}/keys`)).keys;
+  const opens = async (project: string, key: string) =>
+    (await fetch(`${config.endpoint}/tablesdb?queries[]=${encodeURIComponent(JSON.stringify({ method: "limit", values: [1] }))}`, { headers: { "X-Appwrite-Project": project, "X-Appwrite-Key": key } })).ok;
   const ensureProject = async (id: string, name: string, keyItem: string): Promise<string> => {
     const existing = await admin.getProject(id);
     let setupKey = await keychain(keyItem);
     if (existing) {
       if (existing.name !== name || !setupKey) throw new Error(`An Appwrite project called ${id} exists but is not ours. Nothing was changed.`);
-      const db = await fetch(`${config.endpoint}/tablesdb?queries[]=${encodeURIComponent(JSON.stringify({ method: "limit", values: [1] }))}`, { headers: { "X-Appwrite-Project": id, "X-Appwrite-Key": setupKey } });
-      if (!db.ok) throw new Error(`Our stored key does not open ${id}. Nothing was changed.`);
+      if (!(await opens(id, setupKey))) throw new Error(`Our stored key does not open ${id}. Nothing was changed.`);
+      // Older releases stored a key under another name (one the cleanup below
+      // revokes). Make and store the new setup key first, prove it works, and
+      // only then may the old one go.
+      const current = (await keysOf(id)).find((k) => k.secret === setupKey);
+      if (current?.name !== `${id}-setup`) {
+        const fresh = await makeKey(id, `${id}-setup`, FULL);
+        if (!(await opens(id, fresh))) throw new Error(`The new setup key does not open ${id}. Nothing was revoked.`);
+        await writeSecret(keyItem, fresh, "runport-prod");
+        if ((await keychain(keyItem)) !== fresh) throw new Error("The new setup key was not stored. Nothing was revoked.");
+        setupKey = fresh;
+      }
     } else {
       await consoleCall("POST", "/projects", { projectId: id, name, teamId: pins.appwriteOrganizationId, region: "default" });
+      // First thing: no sign-in of any kind until the owner exists and the
+      // one-account cap is set (step 2 opens email codes again).
+      await setAuth(id, Object.fromEntries(AUTH_METHODS.map((m) => [m, false])));
       setupKey = await makeKey(id, `${id}-setup`, FULL);
       await writeSecret(keyItem, setupKey, "runport-prod");
     }
@@ -114,12 +141,15 @@ try {
   const users = (await dash("GET", `/users?queries[]=${encodeURIComponent(JSON.stringify({ method: "limit", values: [10] }))}`)) as { total: number; users: { $id: string; email: string }[] };
   const owner = users.users.find((u) => u.email.toLowerCase() === ownerEmail.toLowerCase());
   if (users.users.some((u) => u.email.toLowerCase() !== ownerEmail.toLowerCase())) throw new Error("The dashboard has an account that is not the owner's. Remove it first; nothing else was changed.");
+  // No owner yet: close every sign-in (including email codes) before creating
+  // it, so no one else can take the only account slot in between.
+  if (!owner) await setAuth(pins.appwriteProjectId, Object.fromEntries(AUTH_METHODS.map((m) => [m, false])));
   ownerId = owner?.$id ?? ((await dash("POST", "/users", { userId: "unique()", email: ownerEmail, name: "Owner" })) as { $id: string }).$id;
   await dash("PATCH", `/users/${ownerId}/verification`, { emailVerification: true });
-  for (const method of ["email-password", "magic-url", "anonymous", "invites", "phone"]) {
-    await consoleCall("PATCH", `/projects/${pins.appwriteProjectId}/auth/${method}`, { enabled: false });
-  }
+  await setAuth(pins.appwriteProjectId, Object.fromEntries(AUTH_METHODS.filter((m) => m !== "email-otp").map((m) => [m, false])));
   await consoleCall("PATCH", `/projects/${pins.appwriteProjectId}/auth/limit`, { total: 1 });
+  // Only now, with the owner in the only slot: email codes on.
+  await setAuth(pins.appwriteProjectId, { "email-otp": true });
   if (!test) {
     await admin.addWebPlatform(pins.appwriteProjectId, pins.domain).catch(() => {});
     await admin.setProjectSmtp(pins.appwriteProjectId, loginSmtp(pins.appwriteProjectId, "Runport", await readSecret("mail-master-key", "runport-prod"), config.mailDomain));
@@ -145,8 +175,8 @@ try {
     workerDashKey = await makeKey(pins.appwriteProjectId, "dashboard-worker", ["rows.read", "rows.write"]);
     await writeSecret(item("dashboard-worker-key"), workerDashKey, "runport-prod");
   }
-  const keys = await consoleCall<{ keys: { $id: string; name: string }[] }>("GET", `/projects/${pins.appwriteProjectId}/keys`);
-  for (const k of keys.keys.filter((k) => k.name === "dashboard-runtime" || k.name === "dashboard-online")) {
+  // Never the setup key in use (rotated above if it carried an old name).
+  for (const k of (await keysOf(pins.appwriteProjectId)).filter((k) => (k.name === "dashboard-runtime" || k.name === "dashboard-online") && k.secret !== dashSetupKey && k.secret !== workerDashKey)) {
     await consoleCall("DELETE", `/projects/${pins.appwriteProjectId}/keys/${k.$id}`);
   }
   console.log("appwrite projects ready");
@@ -204,8 +234,9 @@ await setVars(pins.workerServiceId, {
   WORKER_REQUEST_KEY: requestKey,
   NEXT_TELEMETRY_DISABLED: "1",
   ...(railwayToken ? { RAILWAY_API_TOKEN: railwayToken } : {}),
+  ...(test ? { RAILWAY_TEST_PROJECTS: pins.testRailwayProjectIds!.join(",") } : {}),
 });
-await dropVars(pins.workerServiceId, ["RUNPORT_APP_KEYS"]);
+await dropVars(pins.workerServiceId, test ? ["RUNPORT_APP_KEYS"] : ["RUNPORT_APP_KEYS", "RAILWAY_TEST_PROJECTS"]);
 const instance = (s: string, i: Record<string, unknown>) =>
   railwayApi("mutation($s: String!, $e: String!, $i: ServiceInstanceUpdateInput!) { serviceInstanceUpdate(serviceId: $s, environmentId: $e, input: $i) }", { s, e: pins.environmentId, i });
 await instance(pins.serviceId, { sleepApplication: true });

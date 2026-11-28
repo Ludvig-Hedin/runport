@@ -83,16 +83,15 @@ async function shareAnalytics(slug: string): Promise<string | null> {
 export async function syncDashboard(opts: SyncOptions, opsKey: string, opsProjectId: string): Promise<{ synced: string[] }> {
   const apps = (await loadRegistry(opts.registryFile)).apps.filter((a) => !a.setupPending && isValidSlug(a.slug) && a.createdByPlatform);
 
-  const projects = await railwayApi<{ workspace: { projects: { edges: { node: { id: string; name: string } }[] } } }>(
-    "query($w: String!) { workspace(workspaceId: $w) { projects { edges { node { id name } } } } }",
-    { w: opts.workspaceId },
-  );
-  const inWorkspace = new Map(projects.workspace.projects.edges.map((e) => [e.node.id, e.node.name]));
-
   const pinned: Pinned[] = [];
   for (const app of apps) {
     const link = await railwayLink(app);
-    if (inWorkspace.get(link.id) !== `${app.slug}-app`) throw new Error(`${app.slug}: its Railway project is not in the Runport workspace.`);
+    // Only this app's own project, by id: the workspace is never listed.
+    const project = (await railwayApi<{ project: { name: string; workspaceId: string } | null }>(
+      "query($id: String!) { project(id: $id) { name workspaceId } }",
+      { id: link.id },
+    ).catch(() => ({ project: null }))).project;
+    if (!project || project.workspaceId !== opts.workspaceId || project.name !== `${app.slug}-app`) throw new Error(`${app.slug}: its Railway project is not in the Runport workspace.`);
     if (RESERVED_SLUGS.has(app.projectId)) throw new Error(`${app.slug}: its Appwrite id is reserved for the platform.`);
     pinned.push({
       slug: app.slug, name: app.name, repoUrl: app.repoUrl, git: app.git,

@@ -107,9 +107,13 @@ if ((await sinkUp.exited) !== 0) throw new Error("Could not deploy the mail sink
 // 2. The throwaway app, with a fixture-only registry.
 await run(["bun", "src/dashboard-fixture.ts", "create", join(dir, "fixture")]);
 
-// 3. A pins file for deploy-dashboard.ts: everything isolated.
+// 3. A pins file for deploy-dashboard.ts: everything isolated. The testbed
+// worker may reach only the fixture's own Railway project, by id.
+const fixtureState = JSON.parse(await readFile(join(dir, "fixture", "fixture.json"), "utf8")) as { railwayProjectId?: string };
+if (!fixtureState.railwayProjectId) throw new Error("The fixture did not record its Railway project.");
 await writeFile(join(dir, "testbed.deploy.json"), `${JSON.stringify({
   test: true,
+  testRailwayProjectIds: [fixtureState.railwayProjectId],
   keychainPrefix: `dtest-${id}-`,
   ownerEmail: `owner-${id}@example.invalid`,
   registryFile: join(dir, "fixture", ".platform.json"),

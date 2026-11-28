@@ -16,10 +16,11 @@ export async function ask(slug: string, action: "pause" | "resume"): Promise<str
 
 const FINAL = new Set(["done", "failed", "refused"]);
 /**
- * The worker refuses any request older than two minutes (plus 30 s clock
- * margin). Only after this long in the queue is "it will not run" certain.
+ * The worker never starts an action more than 2.5 minutes after the request
+ * was made (the worker's ACT_DEADLINE_MS, checked right before acting).
+ * Only a request still queued well past that can be called "not run".
  */
-const EXPIRED_AFTER_MS = 3 * 60 * 1000;
+const EXPIRED_AFTER_MS = 4 * 60 * 1000;
 /** How long to keep following a running request before handing over to a reload. */
 const FOLLOW_MS = 10 * 60 * 1000;
 
@@ -27,9 +28,10 @@ const FOLLOW_MS = 10 * 60 * 1000;
 export async function follow(id: string, onUpdate: (view: RequestView) => void = () => {}): Promise<RequestView> {
   const started = Date.now();
   for (;;) {
-    const res = await fetch(`/api/requests/${id}`, { cache: "no-store" });
-    if (res.ok) {
-      const view = (await res.json()) as RequestView;
+    // A failed status check is not a result: stay busy and ask again.
+    const res = await fetch(`/api/requests/${id}`, { cache: "no-store" }).catch(() => null);
+    const view = res?.ok ? ((await res.json().catch(() => null)) as RequestView | null) : null;
+    if (view) {
       onUpdate(view);
       if (FINAL.has(view.state)) {
         if (view.state !== "done") throw new Error(view.error ?? "The worker could not do this.");

@@ -29,14 +29,38 @@ export type RailwayProject = {
   instances: { serviceId: string; environmentId: string; domains: string[] }[];
 };
 
-type ProjectsQuery = {
-  workspace: { projects: { edges: { node: {
-    id: string; name: string;
-    environments: { edges: { node: { id: string; name: string } }[] };
-    volumes: { edges: unknown[] };
-    services: { edges: { node: { id: string; name: string; serviceInstances: { edges: { node: { environmentId: string; domains: { customDomains: { domain: string }[]; serviceDomains: { domain: string }[] } } }[] } } }[] };
-  } }[] } };
+type ProjectNode = {
+  id: string; name: string;
+  environments: { edges: { node: { id: string; name: string } }[] };
+  volumes: { edges: unknown[] };
+  services: { edges: { node: { id: string; name: string; serviceInstances: { edges: { node: { environmentId: string; domains: { customDomains: { domain: string }[]; serviceDomains: { domain: string }[] } } }[] } } }[] };
 };
+
+const PROJECT_FIELDS = `id name
+      environments { edges { node { id name } } }
+      volumes { edges { node { id } } }
+      services { edges { node { id name serviceInstances { edges { node {
+        environmentId
+        domains { customDomains { domain } serviceDomains { domain } }
+      } } } } } }`;
+
+function toProject(node: ProjectNode): RailwayProject {
+  const instances = node.services.edges.flatMap(({ node: s }) =>
+    s.serviceInstances.edges.map(({ node: i }) => ({
+      serviceId: s.id,
+      environmentId: i.environmentId,
+      domains: [...i.domains.customDomains.map((d) => d.domain), ...i.domains.serviceDomains.map((d) => d.domain)],
+    })),
+  );
+  return {
+    id: node.id,
+    name: node.name,
+    environments: node.environments.edges.map((e) => e.node),
+    volumes: node.volumes.edges.length,
+    services: node.services.edges.map(({ node: s }) => ({ id: s.id, name: s.name, domains: instances.filter((i) => i.serviceId === s.id).flatMap((i) => i.domains) })),
+    instances,
+  };
+}
 
 export function makeGql(token: string | undefined): Gql {
   return async <T>(query: string, variables: Record<string, unknown> = {}): Promise<T> => {
@@ -59,35 +83,19 @@ export function makeGql(token: string | undefined): Gql {
 }
 
 export async function workspaceProjects(gql: Gql, workspaceId: string): Promise<RailwayProject[]> {
-  const data = await gql<ProjectsQuery>(
+  const data = await gql<{ workspace: { projects: { edges: { node: ProjectNode }[] } } }>(
     `query($w: String!) { workspace(workspaceId: $w) { projects { edges { node {
-      id name
-      environments { edges { node { id name } } }
-      volumes { edges { node { id } } }
-      services { edges { node { id name serviceInstances { edges { node {
-        environmentId
-        domains { customDomains { domain } serviceDomains { domain } }
-      } } } } } }
+      ${PROJECT_FIELDS}
     } } } } }`,
     { w: workspaceId },
   );
-  return data.workspace.projects.edges.map(({ node }) => {
-    const instances = node.services.edges.flatMap(({ node: s }) =>
-      s.serviceInstances.edges.map(({ node: i }) => ({
-        serviceId: s.id,
-        environmentId: i.environmentId,
-        domains: [...i.domains.customDomains.map((d) => d.domain), ...i.domains.serviceDomains.map((d) => d.domain)],
-      })),
-    );
-    return {
-      id: node.id,
-      name: node.name,
-      environments: node.environments.edges.map((e) => e.node),
-      volumes: node.volumes.edges.length,
-      services: node.services.edges.map(({ node: s }) => ({ id: s.id, name: s.name, domains: instances.filter((i) => i.serviceId === s.id).flatMap((i) => i.domains) })),
-      instances,
-    };
-  });
+  return data.workspace.projects.edges.map(({ node }) => toProject(node));
+}
+
+/** One project, by id. */
+export async function projectById(gql: Gql, id: string): Promise<RailwayProject | null> {
+  const data = await gql<{ project: ProjectNode | null }>(`query($id: String!) { project(id: $id) { ${PROJECT_FIELDS} } }`, { id });
+  return data.project ? toProject(data.project) : null;
 }
 
 export type BillingPeriod = { start: string; end: string; accountTotal: number };

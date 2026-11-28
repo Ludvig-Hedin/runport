@@ -12,7 +12,7 @@
 //   bun src/dashboard-fixture.ts create <new dir>   (the dir must not exist)
 //   bun src/dashboard-fixture.ts remove <dir>
 // Run with PLATFORM_KEYCHAIN_SERVICE=runport-prod PLATFORM_APPWRITE_ENDPOINT=https://admin.runport.app/v1.
-import { cp, mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { AppwriteAdmin } from "./appwrite-admin";
 import { config } from "./config";
@@ -20,7 +20,7 @@ import { createRailwayProject, railwayApi } from "./railway-api";
 import { consoleSession } from "./sync-dashboard";
 
 const MARKER = "runport-dashboard-fixture-v1";
-type State = { marker: string; slug: string; dir: string; appwriteProjectId?: string; railwayProjectId?: string; workspaceId: string; files?: string[] };
+type State = { marker: string; slug: string; dir: string; appwriteProjectId?: string; railwayProjectId?: string; workspaceId: string; files?: string[]; generated?: string[] };
 
 const [command, dirArg] = process.argv.slice(2);
 if (!dirArg || (command !== "create" && command !== "remove")) throw new Error("Usage: bun src/dashboard-fixture.ts create|remove <dir>");
@@ -52,10 +52,13 @@ if (command === "remove") {
       await railwayApi("mutation($id: String!) { projectDelete(id: $id) }", { id: state.railwayProjectId });
     } else if (p) console.warn(`Kept Railway project ${state.railwayProjectId}: it does not look like this fixture.`);
   }
-  // Only the files create recorded making, then folders that are left empty.
-  // Anything added later stays.
+  // Only the files create recorded as it made them, the dependency folders it
+  // recorded before installing, then folders left empty. Anything else stays.
   const made = (state.files ?? []).map((f) => join(dir, f)).filter((f) => f.startsWith(`${dir}/`));
   for (const f of made) await unlink(f).catch(() => {});
+  for (const g of (state.generated ?? []).map((f) => join(dir, f))) {
+    if (g.startsWith(`${dir}/${state.slug}/`) && g.endsWith("/node_modules")) await rm(g, { recursive: true, force: true });
+  }
   const dirs = [...new Set(made.flatMap((f) => { const out: string[] = []; let d = f; while ((d = d.slice(0, d.lastIndexOf("/"))) && d.startsWith(dir) && d !== dir) out.push(d); return out; }))];
   for (const d of dirs.sort((a, b) => b.length - a.length)) await rmdir(d).catch(() => {});
   await unlink(join(dir, ".platform.json")).catch(() => {});
@@ -83,18 +86,29 @@ const seedScopes = ["users.read", "users.write", "databases.read", "databases.wr
 const seedKey = (await session.call<{ secret: string }>("POST", `/projects/${slug}/keys`, { keyId: "unique()", name: "fixture-online", scopes: seedScopes, expire: null })).secret;
 await session.close();
 
-await cp(join(import.meta.dir, "..", "..", "templates", "nextjs-appwrite"), folder, {
-  recursive: true,
-  filter: (src) => !/(node_modules|\.next|\.env\.local|\.mcp\.json)$/.test(src),
-});
-await record({ files: await walk(folder) });
+// Record each file before it is made: the template's own files, by name.
+const template = join(import.meta.dir, "..", "..", "templates", "nextjs-appwrite");
+const skip = (src: string) => /(node_modules|\.next|\.env\.local|\.mcp\.json)$/.test(src);
+async function templateFiles(d: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const e of await readdir(d, { withFileTypes: true })) {
+    const full = join(d, e.name);
+    if (skip(full)) continue;
+    if (e.isDirectory()) out.push(...(await templateFiles(full)));
+    else out.push(join(slug, full.slice(template.length + 1)));
+  }
+  return out;
+}
+await record({ files: await templateFiles(template) });
+await cp(template, folder, { recursive: true, filter: (src) => !skip(src) });
 const env = { ...process.env, APPWRITE_ENDPOINT: config.endpoint, APPWRITE_PROJECT_ID: slug, APPWRITE_API_KEY: seedKey };
+// The dependency folder the install makes, recorded before it exists.
+if (await exists(join(folder, "node_modules"))) throw new Error("The fixture folder already has dependencies; it was not made by this run.");
+await record({ generated: [join(slug, "node_modules")] });
 for (const step of [["bun", "install"], ["bun", "run", "setup"]]) {
   const proc = Bun.spawn(step, { cwd: folder, env, stdout: "ignore", stderr: "pipe" });
   const code = await proc.exited;
   if (code !== 0) console.error((await new Response(proc.stderr).text()).split("\n").filter((l) => /error/i.test(l)).slice(0, 3).join("\n").slice(0, 400));
-  // Record what exists so far, so a failed run can still be removed.
-  await record({ files: await walk(folder) });
   if (code !== 0) throw new Error(`${step.join(" ")} failed in the fixture.`);
 }
 const api = async (method: string, path: string, body?: unknown, form?: FormData) => {
@@ -138,18 +152,6 @@ for (const args of [["link", "--project", projectId, "--environment", environmen
   if ((await proc.exited) !== 0) throw new Error(`railway ${args[0]} failed for the fixture.`);
 }
 console.log(`railway fixture deploying at https://${domain.serviceDomainCreate.domain}`);
-
-// Record every file this run made, so remove deletes exactly those.
-async function walk(d: string): Promise<string[]> {
-  const out: string[] = [];
-  for (const e of await readdir(d, { withFileTypes: true })) {
-    const full = join(d, e.name);
-    if (e.isDirectory()) out.push(...(await walk(full)));
-    else out.push(full.slice(dir.length + 1));
-  }
-  return out;
-}
-await record({ files: await walk(folder) });
 
 // 3. A registry with only the fixture, for the testbed's sync.
 await writeFile(join(dir, ".platform.json"), `${JSON.stringify({ apps: [{

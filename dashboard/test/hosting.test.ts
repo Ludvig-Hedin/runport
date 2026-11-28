@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { type Deployment, type Gql, hostingStatus, resumeHosting, stopHosting } from "../lib/ops/hosting";
+import { type Deployment, type Gql, hostingStatus, resumeHosting, stopHosting, waitUntilServing } from "../lib/ops/hosting";
+import { shownStatus } from "../lib/worker/ops";
 
 // A fake Railway that behaves like the real one where it matters:
 // a sleeping deployment cannot be stopped, only removed; a redeploy makes a
@@ -7,7 +8,7 @@ import { type Deployment, type Gql, hostingStatus, resumeHosting, stopHosting } 
 
 const pins = { projectId: "p", environmentId: "e", serviceId: "s" };
 
-function fakeRailway(initial: Deployment[], opts: { imageExpired?: boolean; older?: (Deployment & { projectId: string; environmentId: string; serviceId: string })[] } = {}) {
+function fakeRailway(initial: Deployment[], opts: { imageExpired?: boolean; redeployStatus?: string; finishOnCancel?: boolean; older?: (Deployment & { projectId: string; environmentId: string; serviceId: string })[] } = {}) {
   const list = initial.map((d) => ({ ...d }));
   const calls: string[] = [];
   let n = 0;
@@ -28,13 +29,14 @@ function fakeRailway(initial: Deployment[], opts: { imageExpired?: boolean; olde
     if (query.includes("deploymentRedeploy(")) {
       calls.push(`redeploy:${id}`);
       if (opts.imageExpired) throw new Error("image not found");
-      const fresh = { id: `new-${++n}`, status: "SUCCESS", createdAt: "2026-11-28T12:00:00Z", deploymentStopped: false };
+      const fresh = { id: `new-${++n}`, status: opts.redeployStatus ?? "SUCCESS", createdAt: "2026-11-28T12:00:00Z", deploymentStopped: false };
       list.unshift(fresh);
       return { deploymentRedeploy: { id: fresh.id } } as T;
     }
     if (query.includes("deploymentCancel(")) {
       calls.push(`cancel:${id}`);
-      d!.status = "REMOVED";
+      // finishOnCancel: the build finished just as it was cancelled, and now serves.
+      d!.status = opts.finishOnCancel ? "SUCCESS" : "REMOVED";
       return { deploymentCancel: true } as T;
     }
     if (query.includes("deployment(id")) {
@@ -73,7 +75,7 @@ test("resuming a sleeping app that was paused starts exactly that deployment aga
   const paused = await stopHosting(rw.gql, pins, { delayMs: 0 });
   const started = await resumeHosting(rw.gql, pins, paused!.id);
   expect(rw.calls).toEqual(["remove:d1", "redeploy:d1"]);
-  expect(started).toBe("new-1");
+  expect(started).toEqual({ id: "new-1", already: false });
   expect(hostingStatus(rw.list)).toBe("live");
 });
 
@@ -90,7 +92,7 @@ test("resume explains an expired image instead of failing silently", async () =>
 
 test("resume does nothing when something already serves", async () => {
   const rw = fakeRailway([dep("d1", "SUCCESS")]);
-  expect(await resumeHosting(rw.gql, pins, "d1")).toBe("d1");
+  expect(await resumeHosting(rw.gql, pins, "d1")).toEqual({ id: "d1", already: true });
   expect(rw.calls).toEqual([]);
 });
 
@@ -133,4 +135,44 @@ test("an older version serving while a newer one builds: pause stops both and re
   expect(paused?.id).toBe("d1");
   await resumeHosting(rw.gql, pins, paused!.id);
   expect(rw.calls).toEqual(["cancel:d3", "stop:d1", "redeploy:d1"]);
+});
+
+test("a build that finishes while being cancelled is saved before it is stopped", async () => {
+  // Only a build is listed at first; it becomes the serving deployment during the cancel.
+  const rw = fakeRailway([dep("d3", "BUILDING")], { finishOnCancel: true });
+  const order: string[] = [];
+  const spy: Gql = async (q, v) => {
+    if (q.startsWith("mutation")) order.push(q.includes("Cancel") ? `cancel:${v.id}` : `stop:${v.id}`);
+    return rw.gql(q, v);
+  };
+  const paused = await stopHosting(spy, pins, { delayMs: 0, beforeStop: async (d) => void order.push(`save:${d.id}`) });
+  expect(paused?.id).toBe("d3");
+  expect(order).toEqual(["cancel:d3", "save:d3", "stop:d3"]);
+});
+
+test("a paused app with a newer failed deploy still shows Paused, with Resume", () => {
+  const list = [dep("d2", "FAILED"), dep("d1", "SUCCESS", true)];
+  expect(hostingStatus(list)).toBe("down");
+  expect(shownStatus(hostingStatus(list), true)).toBe("paused");
+  expect(shownStatus(hostingStatus(list), false)).toBe("down");
+  // Serving again wins over an old pause record.
+  expect(shownStatus("live", true)).toBe("live");
+});
+
+test("resume refuses while another version is starting", async () => {
+  const rw = fakeRailway([dep("d4", "BUILDING"), dep("d1", "REMOVED")]);
+  await expect(resumeHosting(rw.gql, pins, "d1")).rejects.toThrow("starting right now");
+  expect(rw.calls).toEqual([]);
+});
+
+test("resume reports whether the new deployment really serves", async () => {
+  const ok = fakeRailway([dep("d1", "REMOVED")]);
+  const started = await resumeHosting(ok.gql, pins, "d1");
+  expect(await waitUntilServing(ok.gql, pins, started.id, { timeoutMs: 0, delayMs: 0 })).toBe("serving");
+  const bad = fakeRailway([dep("d1", "REMOVED")], { redeployStatus: "FAILED" });
+  const s2 = await resumeHosting(bad.gql, pins, "d1");
+  expect(await waitUntilServing(bad.gql, pins, s2.id, { timeoutMs: 0, delayMs: 0 })).toBe("failed");
+  const slow = fakeRailway([dep("d1", "REMOVED")], { redeployStatus: "DEPLOYING" });
+  const s3 = await resumeHosting(slow.gql, pins, "d1");
+  expect(await waitUntilServing(slow.gql, pins, s3.id, { timeoutMs: 0, delayMs: 0 })).toBe("starting");
 });

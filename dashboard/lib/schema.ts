@@ -78,7 +78,7 @@ export const OPS_TABLES: TableSpec[] = [
     ],
   },
   // One row per app while an action runs on it (pause or resume).
-  { id: "app_locks", name: "App locks", columns: [text("slug", 64, true), text("until", 16, true)] },
+  { id: "app_locks", name: "App locks", columns: [text("slug", 64, true), text("until", 16, true), text("owner", 32)] },
   // One row per request a worker instance has taken, so none runs twice.
   { id: "request_claims", name: "Request claims", columns: [text("claimedAtMs", 16, true)] },
   // One row per owner proof the worker has used, so none works twice.

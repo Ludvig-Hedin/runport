@@ -41,8 +41,12 @@ export type StopOptions = {
   tries?: number;
   delayMs?: number;
   drainMs?: number;
-  /** Called with the serving deployment before anything is stopped, so it can be saved first. */
-  beforeStop?: (serving: Deployment | null) => Promise<void>;
+  /**
+   * Called with the serving deployment before anything is stopped, so it can
+   * be saved first; called again before acting whenever a different
+   * deployment is found serving (say a build finished while being cancelled).
+   */
+  beforeStop?: (serving: Deployment) => Promise<void>;
 };
 
 /**
@@ -54,7 +58,6 @@ export type StopOptions = {
  */
 export async function stopHosting(gql: Gql, pins: Pins, opts: StopOptions = {}): Promise<Deployment | null> {
   let paused: Deployment | null = null;
-  let saved = false;
   for (let i = 0; i < (opts.tries ?? 20); i++) {
     const list = await deployments(gql, pins);
     const serving = list.filter(isServing);
@@ -66,11 +69,12 @@ export async function stopHosting(gql: Gql, pins: Pins, opts: StopOptions = {}):
       if (!after.some(isServing) && !after.some(isStarting)) return paused;
       continue;
     }
-    paused ??= serving[0] ?? null;
-    if (!saved) {
-      // Save what was serving before touching anything, so a crash here can never lose it.
-      await opts.beforeStop?.(paused);
-      saved = true;
+    // Save what serves before touching anything, every time a new one appears,
+    // so a crash at any point can never lose it.
+    const newest = serving[0];
+    if (newest && newest.id !== paused?.id) {
+      await opts.beforeStop?.(newest);
+      paused = newest;
     }
     for (const d of starting) await gql(`mutation($id: String!) { deploymentCancel(id: $id) }`, { id: d.id }).catch(() => {});
     for (const d of serving) {
@@ -89,10 +93,11 @@ type Owned = Deployment & { projectId: string; environmentId: string; serviceId:
  * deployment is looked up by id when it is not among the newest; if it is
  * gone or belongs elsewhere, resume refuses rather than start another image.
  */
-export async function resumeHosting(gql: Gql, pins: Pins, pausedId: string | null): Promise<string> {
+export async function resumeHosting(gql: Gql, pins: Pins, pausedId: string | null): Promise<{ id: string; already: boolean }> {
   const list = await deployments(gql, pins);
   const already = list.find(isServing);
-  if (already) return already.id;
+  if (already) return { id: already.id, already: true };
+  if (list.some(isStarting)) throw new SafeError("A new version is starting right now. Try Resume again when it is done.");
   let target: Deployment | undefined;
   if (pausedId) {
     target = list.find((d) => d.id === pausedId);
@@ -118,5 +123,22 @@ export async function resumeHosting(gql: Gql, pins: Pins, pausedId: string | nul
   ).catch(() => {
     throw new SafeError("Railway could not start the paused version again. Its image may have expired; deploy the app again.");
   });
-  return out.deploymentRedeploy.id;
+  return { id: out.deploymentRedeploy.id, already: false };
+}
+
+/** Waits until a deployment serves ("serving"), ends without serving ("failed"), or time runs out ("starting"). */
+export async function waitUntilServing(
+  gql: Gql,
+  pins: Pins,
+  id: string,
+  opts: { timeoutMs: number; delayMs?: number },
+): Promise<"serving" | "failed" | "starting"> {
+  const until = Date.now() + opts.timeoutMs;
+  for (;;) {
+    const d = (await deployments(gql, pins)).find((x) => x.id === id);
+    if (d && isServing(d)) return "serving";
+    if (d && !isStarting(d)) return "failed";
+    if (Date.now() >= until) return "starting";
+    await wait(opts.delayMs ?? 3000);
+  }
 }
