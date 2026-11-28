@@ -1,5 +1,5 @@
 import "server-only";
-import { platformServiceUp } from "./railway";
+import { loadPlatform, STALE_MS } from "./status";
 
 // Platform health as the owner sees it. Public health URLs where they exist;
 // the mail gateway is private to Runport's network, so its Railway status is used.
@@ -21,8 +21,9 @@ export async function platformHealth(): Promise<Health[]> {
     probe(`${appwrite}/health/version`),
     probe("https://git.runport.app/api/healthz"),
     probe("https://analytics.runport.app/api/heartbeat"),
-    platformServiceUp("mail-gateway").then(
-      (up): Health["state"] => (up === null ? "unknown" : up ? "ok" : "down"),
+    // The mail gateway is private to Runport's network; the worker reports its Railway status.
+    loadPlatform().then(
+      (p): Health["state"] => (!p || Date.now() - p.updatedAtMs > STALE_MS || p.mailUp === null ? "unknown" : p.mailUp ? "ok" : "down"),
       (): Health["state"] => "unknown",
     ),
   ]);

@@ -1,10 +1,9 @@
 import "server-only";
 import { visitorsLast7Days, type Visitors } from "./analytics";
-import { deleteRecord } from "./app-ops";
-import { isActive } from "@/lib/ops/delete-flow";
-import { type AppStatus, costByProject, listApps } from "./railway";
+import { type AppStatus, loadPlatform, loadStatus, STALE_MS } from "./status";
 
-// The plain data each app row shows. Built on the server; holds no secrets.
+// The plain data each app row shows, from the worker's status table plus
+// visitor counts from Umami (view-only). Holds no secrets.
 
 export type GitInfo = { host: "runport" | "github" | "other"; url: string } | null;
 
@@ -36,27 +35,24 @@ export function gitInfo(repoUrl: string | null | undefined): GitInfo {
   }
 }
 
+/** Throws when the worker has not reported recently, so the list shows its error state. */
 export async function appRows(): Promise<AppRow[]> {
-  const [apps, cost] = await Promise.all([listApps(), costByProject().catch(() => null)]);
+  const platform = await loadPlatform();
+  if (!platform || platform.railwayError || Date.now() - platform.updatedAtMs > STALE_MS) throw new Error("status unavailable");
+  const status = await loadStatus();
   const rows = await Promise.all(
-    apps.map(async (app): Promise<AppRow | null> => {
-      const record = await deleteRecord(app).catch(() => null);
-      // A finished delete: the app is gone, even if its list entry was not removed yet.
-      if (record?.state === "done") return null;
-      const active = !app.problem && record && isActive(record.state) ? record : null;
-      return {
-      slug: app.pins.slug,
-      name: app.pins.name,
-      url: app.url,
-      status: active ? "unverified" : app.status,
-      problem: app.problem ?? (active ? (active.state === "stuck" ? "A delete could not undo itself. The app stays stopped." : "A delete is running or stopped partway.") : null),
-      deleting: !!active,
-      lastDeployAt: app.lastDeployAt,
-      costUsd: cost ? (cost.get(app.pins.railwayProjectId) ?? 0) : null,
-      visitors: await visitorsLast7Days(app.pins.slug, app.pins.analyticsSiteId),
-      git: gitInfo(app.pins.repoUrl),
-      };
-    }),
+    status.map(async (s): Promise<AppRow> => ({
+      slug: s.slug,
+      name: s.name,
+      url: s.url,
+      status: s.status,
+      problem: s.problem,
+      deleting: s.deleting,
+      lastDeployAt: s.lastDeployAt,
+      costUsd: s.costUsd,
+      visitors: await visitorsLast7Days(s.slug, s.analyticsSiteId),
+      git: gitInfo(s.repoUrl),
+    })),
   );
-  return rows.filter((r): r is AppRow => !!r).sort((a, b) => a.name.localeCompare(b.name, "en"));
+  return rows.sort((a, b) => a.name.localeCompare(b.name, "en"));
 }

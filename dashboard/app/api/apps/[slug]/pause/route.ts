@@ -1,13 +1,5 @@
-import { pauseApp } from "@/lib/server/app-ops";
-import { errorMessage, guardAction } from "@/lib/server/guard";
-
-export async function POST(request: Request, { params }: { params: Promise<{ slug: string }> }) {
-  const guard = await guardAction(request, (await params).slug);
-  if ("response" in guard) return guard.response;
-  try {
-    await pauseApp(guard.app);
-    return Response.json({ status: "paused" });
-  } catch (error) {
-    return Response.json({ error: errorMessage(error) }, { status: 502 });
-  }
+// Moved: the public dashboard only records owner requests for the private
+// worker (POST /api/apps/[slug]/request). This route can be deleted.
+export function POST() {
+  return Response.json({ error: "Gone" }, { status: 410 });
 }

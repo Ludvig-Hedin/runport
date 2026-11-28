@@ -20,7 +20,7 @@ export function toSlug(name: string): string {
 }
 
 /** Ids the platform uses for itself: Appwrite's console project, the mail gateway's system sender and the dashboard's Appwrite project. */
-export const RESERVED_SLUGS = new Set(["appwrite", "console", "runport", "sitedock", "system", "admin", "alerts", "analytics", "mail-gateway", "mailpit", "dashboard"]);
+export const RESERVED_SLUGS = new Set(["appwrite", "console", "runport", "sitedock", "system", "admin", "alerts", "analytics", "mail-gateway", "mailpit", "dashboard", "runport-ops"]);
 
 export function isValidSlug(slug: string): boolean {
   return /^[a-z][a-z0-9-]{1,35}$/.test(slug) && !slug.endsWith("-") && !slug.includes("--") && !RESERVED_SLUGS.has(slug);

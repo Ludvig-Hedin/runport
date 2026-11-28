@@ -15,8 +15,9 @@ const backupName = process.argv[2] ?? "";
 const keep = process.argv.includes("--keep");
 if (!/^[a-z0-9][a-zA-Z0-9-]{0,80}$/.test(backupName)) throw new Error("Usage: bun src/restore-app-backup.ts <backup name> [--keep]");
 
-const dashboardKey = await readSecret("dashboard-appwrite-key", "runport-prod");
-const dashboard = appwriteApi(config.endpoint, "dashboard", dashboardKey);
+// Backups and delete records live in the private ops project.
+const opsKey = await readSecret("ops-appwrite-key", "runport-prod");
+const dashboard = appwriteApi(config.endpoint, "runport-ops", opsKey);
 
 // The saved checksum comes from the delete's own record, not from the file.
 const q = encodeURIComponent(JSON.stringify({ method: "equal", attribute: "backup", values: [backupName] }));

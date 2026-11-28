@@ -1,9 +1,11 @@
-// Fills the dashboard's trusted app list from this Mac's app registry.
+// Fills the trusted app list (in the private "runport-ops" Appwrite project,
+// which the public dashboard cannot open) from this Mac's app registry.
 // For each app it pins the ids the dashboard may act on (Railway workspace,
 // project, environment, service and the Appwrite project), checked against
 // the app folder's own Railway link and Railway's API. It also makes the two
 // small Appwrite keys per app the dashboard uses (read only, and
-// project.write for a verified delete) and lets the dashboard's view-only
+// project.write for a verified delete; they go only to the private worker)
+// and lets the dashboard's view-only
 // stats account see the app's analytics site.
 //
 // Used by deploy-dashboard.ts. Run alone with:
@@ -127,7 +129,7 @@ async function keysFor(app: AppRecord, opts: SyncOptions, session: Awaited<Retur
 }
 
 /** Writes the pinned rows and returns the key map for RUNPORT_APP_KEYS. */
-export async function syncDashboard(opts: SyncOptions, dashboardKey: string): Promise<{ keys: Record<string, KeyPair>; synced: string[]; withoutKeys: string[] }> {
+export async function syncDashboard(opts: SyncOptions, opsKey: string, opsProjectId = "runport-ops"): Promise<{ keys: Record<string, KeyPair>; synced: string[]; withoutKeys: string[] }> {
   const registry = await loadRegistry();
   const extra = opts.extraRegistry ? (await loadRegistry(opts.extraRegistry)).apps : [];
   const apps = [...registry.apps, ...extra].filter((a) => !a.setupPending && isValidSlug(a.slug) && a.createdByPlatform);
@@ -170,14 +172,15 @@ export async function syncDashboard(opts: SyncOptions, dashboardKey: string): Pr
     await session.close();
   }
 
-  // The dashboard's table: one row per pinned app, row id = slug. Stale rows go.
+  // The private ops project's table: one row per pinned app, row id = slug.
+  // Only the worker and this Mac can open it. Stale rows go.
   const db = (method: string, path: string, body?: unknown) =>
     fetch(`${endpoint()}/tablesdb/main/tables/apps${path}`, {
       method,
-      headers: { "Content-Type": "application/json", "X-Appwrite-Project": "dashboard", "X-Appwrite-Key": dashboardKey },
+      headers: { "Content-Type": "application/json", "X-Appwrite-Project": opsProjectId, "X-Appwrite-Key": opsKey },
       body: body === undefined ? undefined : JSON.stringify(body),
     }).then(async (r) => {
-      if (!r.ok && r.status !== 404) throw new Error(`Dashboard table ${method} answered ${r.status}.`);
+      if (!r.ok && r.status !== 404) throw new Error(`Ops table ${method} answered ${r.status}.`);
       return r.status === 204 || !r.ok ? null : r.json();
     });
   const rows = (await db("GET", `/rows?queries[]=${encodeURIComponent(JSON.stringify({ method: "limit", values: [500] }))}`)) as { rows: { $id: string }[] };

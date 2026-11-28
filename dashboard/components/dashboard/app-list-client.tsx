@@ -3,7 +3,8 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppRow } from "@/lib/server/overview";
-import type { AppStatus } from "@/lib/server/railway";
+import type { AppStatus } from "@/lib/server/status";
+import { ask, follow } from "./requests";
 import { DeleteSheet } from "./delete-sheet";
 import { ago, exactTime, money } from "./format";
 import { Toast, useToast } from "./toast";
@@ -71,9 +72,7 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
     setBusy({ slug: row.slug, action });
     setRowError(null);
     try {
-      const res = await fetch(`/api/apps/${encodeURIComponent(row.slug)}/${action}`, { method: "POST" });
-      const body = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) throw new Error(body.error ?? "Railway did not answer.");
+      await follow(await ask(row.slug, action), undefined, 3 * 60 * 1000);
       setStatus(row.slug, action === "pause" ? "paused" : "deploying");
       polls.current = 0;
       toast.show(action === "pause" ? `${row.name} is paused.` : `${row.name} is starting.`);

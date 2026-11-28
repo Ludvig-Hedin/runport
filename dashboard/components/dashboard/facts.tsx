@@ -1,6 +1,6 @@
 import "server-only";
 import { platformHealth } from "@/lib/server/health";
-import { lastBackup, PLAN_MINIMUM_USD, runportCost } from "@/lib/server/railway";
+import { loadPlatform, PLAN_MINIMUM_USD, STALE_MS } from "@/lib/server/status";
 import { ago, exactTime, money, shortDate } from "./format";
 import { BlockError } from "./retry";
 
@@ -31,9 +31,22 @@ export function FactSkeleton({ label }: { label: string }) {
   );
 }
 
+/** The worker's latest platform facts, or a reason they are missing. */
+async function platformOr(what: string): Promise<{ ok: true; p: NonNullable<Awaited<ReturnType<typeof loadPlatform>>> } | { ok: false }> {
+  const p = await loadPlatform();
+  if (!p || p.railwayError || Date.now() - p.updatedAtMs > STALE_MS) {
+    logFailure(what, new Error(p?.railwayError ?? (p ? "stale" : "no status yet")));
+    return { ok: false };
+  }
+  return { ok: true, p };
+}
+
 export async function CostFact() {
   try {
-    const { total, period } = await runportCost();
+    const got = await platformOr("cost");
+    if (!got.ok || got.p.costUsd === null || got.p.costError) throw new Error("cost");
+    const total = got.p.costUsd;
+    const period = { accountTotal: got.p.accountTotal ?? 0, start: got.p.periodStart ?? "", end: got.p.periodEnd ?? "" };
     const share = Math.min(1, total / PLAN_MINIMUM_USD);
     return (
       <Fact label="Cost this month">
@@ -61,7 +74,9 @@ export async function CostFact() {
 
 export async function BackupFact() {
   try {
-    const last = await lastBackup();
+    const got = await platformOr("backup");
+    if (!got.ok || got.p.backupError) throw new Error("backup");
+    const last = got.p.backupAt ? { ok: !!got.p.backupOk, at: got.p.backupAt } : null;
     if (!last) {
       return (
         <Fact label="Last backup">

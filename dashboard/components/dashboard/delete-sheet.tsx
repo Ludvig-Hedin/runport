@@ -1,7 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useId, useState } from "react";
-import type { Inventory } from "@/lib/server/app-ops";
+import { ask, follow } from "./requests";
+
+type Inventory = { users: number; tables: number; rows: number; files: number; bytes: number; blocked: string | null };
 import type { AppRow } from "@/lib/server/overview";
 import { bytes, plural } from "./format";
 
@@ -44,10 +46,8 @@ export function DeleteSheet({ row, visible, onRequestClose, onClosed, onDeleted 
     setCountError(null);
     setInventory(null);
     try {
-      const res = await fetch(`/api/apps/${encodeURIComponent(row.slug)}/inventory`, { cache: "no-store" });
-      const body = (await res.json()) as Inventory & { error?: string };
-      if (!res.ok) throw new Error(body.error ?? "No answer.");
-      setInventory(body);
+      const view = await follow(await ask(row.slug, "inventory"), undefined, 2 * 60 * 1000);
+      setInventory(view.result as Inventory);
     } catch {
       setCountError("Couldn’t count what’s in this app.");
     }
@@ -85,41 +85,23 @@ export function DeleteSheet({ row, visible, onRequestClose, onClosed, onDeleted 
   async function start() {
     if (!canDelete) return;
     setRun({ state: "running", step: "stop" });
-    let step: Step = "stop";
+    let step = "stop" as Step;
     try {
-      const res = await fetch(`/api/apps/${encodeURIComponent(row.slug)}/delete`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ confirm: typed }),
-      });
-      if (!res.ok || !res.body) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        throw Object.assign(new Error(body.error ?? "The delete did not start."), { deleted: false });
-      }
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buffer = "";
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += value;
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines.filter(Boolean)) {
-          const event = JSON.parse(line) as { step: Step | "error"; error?: string; deleted?: boolean; backup?: string; failedAt?: Step };
-          if (event.step === "error") throw Object.assign(new Error(event.error), { deleted: !!event.deleted });
-          if (event.step === "done") {
-            setRun({ state: "done", backup: event.backup ?? "" });
-            setTimeout(() => onDeleted(row, event.backup ?? ""), 1800);
-            return;
-          }
-          step = event.step;
+      const id = await ask(row.slug, "delete", typed);
+      const view = await follow(id, (v) => {
+        const next = v.step as Step | null;
+        if (next && next !== "done" && next !== step) {
+          step = next;
           setRun({ state: "running", step });
         }
-      }
-      throw Object.assign(new Error("The connection ended before the delete finished. Reload to see where it got to."), { deleted: step === "data" || step === "hosting" });
+      });
+      const backup = (view.result as { backup?: string } | null)?.backup ?? "";
+      setRun({ state: "done", backup });
+      setTimeout(() => onDeleted(row, backup), 1800);
+      return;
     } catch (error) {
-      const e = error as Error & { deleted?: boolean };
-      setRun({ state: "failed", step, error: e.message, deleted: !!e.deleted });
+      const e = error as Error;
+      setRun({ state: "failed", step, error: e.message, deleted: step === "data" || step === "hosting" });
     }
   }
 

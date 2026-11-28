@@ -2,7 +2,11 @@
 // The tables and the backup bucket are private to the server key.
 
 import { AppwriteException, Client, Storage, TablesDB } from "node-appwrite";
-import { DATABASE_ID, TABLES, type ColumnSpec } from "../lib/schema";
+import { DATABASE_ID, OPS_TABLES, TABLES as DASHBOARD_TABLES, type ColumnSpec } from "../lib/schema";
+
+// SETUP_SCHEMA=ops sets up the private ops project; otherwise the dashboard.
+const OPS = process.env.SETUP_SCHEMA === "ops";
+const TABLES = OPS ? OPS_TABLES : DASHBOARD_TABLES;
 
 function env(name: string): string {
   const value = process.env[name];
@@ -65,7 +69,7 @@ async function main(): Promise<void> {
   // Private bucket for the backup taken before an app is deleted. No one
   // but the server key can read it.
   const storage = new Storage(client);
-  if (!(await exists(() => storage.getBucket({ bucketId: "app-backups" })))) {
+  if (OPS && !(await exists(() => storage.getBucket({ bucketId: "app-backups" })))) {
     await storage.createBucket({ bucketId: "app-backups", name: "App backups", permissions: [], fileSecurity: false, encryption: true, antivirus: false });
     console.log("created bucket app-backups");
   }

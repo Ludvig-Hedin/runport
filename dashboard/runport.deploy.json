@@ -10,5 +10,9 @@
   "domain": "dash.runport.app",
   "port": "3000",
   "appwriteEndpoint": "https://admin.runport.app/v1",
-  "appwriteOrganizationId": "6adce12da761bdc73daf"
+  "appwriteOrganizationId": "6adce12da761bdc73daf",
+  "workerServiceId": "eb52c2ef-7946-40a5-83af-7b236d44fce5",
+  "workerServiceName": "worker",
+  "opsProjectId": "runport-ops",
+  "opsProjectName": "Runport ops"
 }
