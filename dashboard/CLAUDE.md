@@ -25,20 +25,18 @@ branch `dashboard-app-delete` and is not part of this release. Built from
   deployment that served; removed once the app serves again). The old
   `app_locks` and `request_claims` tables are no longer used.
 
-## One writer
+## One worker process, by construction
 
-Appwrite 2.6.1 has no compare-and-set, so the worker uses no lock rows.
-Exactly one worker process writes: the service runs one replica with no
-overlap, and each process writes a fresh generation id to `worker_state` at
-start and checks it before every Railway change and every table write
-(`lib/worker/fence.ts`); a replaced process stops. Inside the process each
-app has an in-memory queue (`forApp` in `lib/worker/ops.ts`): its actions,
-its status write and its pause-record cleanup run one at a time, and
-different apps run side by side.
-
-`test/public-boundary.test.ts` fails if public code calls Railway, holds any
-Appwrite key, reads a worker credential, imports worker modules, or if the
-worker has delete code.
+The worker service has a small Railway volume at `/data`. Railway never runs
+two deployments of a service with a volume at the same time, and allows no
+replicas with one (docs.railway.com/reference/volumes, "Caveats"). The
+process also takes an exclusive `flock` on `/data/worker.lock` at start and
+holds it for its whole life (`lib/worker/single.ts`); without the volume or
+the lock it exits. So no two workers can ever overlap, and there are no lock
+rows. Inside the process each app has an in-memory queue (`forApp` in
+`lib/worker/ops.ts`): its actions, its status write and its pause-record
+cleanup run one at a time; different apps run side by side. The volume
+holds only the lock file (well under a cent a month).
 
 ## Who gets in, and who may act
 
@@ -60,15 +58,17 @@ once. Known limit: someone controlling the running public code while the
 owner uses it sees the owner's session.
 
 The worker refuses a request older than 2 minutes when it first sees it,
-and accepts it (moves it to "running") only if it is at most 2.5 minutes
-old; once accepted it runs, even if it waits behind its own app. Running
-requests beat every 10 s. The browser follows a request until it is done,
+moves it to "running" (taken only once that write is saved; an unclear write
+is read back), checks its age again (at most 2.5 minutes) right before it
+enters the app's queue, and from then on runs it, even if it waits behind
+its own app. It writes the app's new status first, then the result, and
+nothing after that. The browser follows a request until it is done,
 "starting" (resumed but not up yet; the page says so and keeps refreshing),
 failed or refused, keeps waiting through failed status checks, and only says
-"Nothing was changed" for a request still queued after 4 minutes. A request
-left "running" with no sign of life for a minute (a stopped worker) is
-closed from Railway's view of the app; a Resume whose app is still
-deploying becomes "starting", never "done".
+"Nothing was changed" for a request still queued after 4 minutes. At start,
+and every 30 s, a request still "running" from before this process started
+was left by a worker that ended; it is settled in its app's queue from
+Railway's view of the app (a Resume still deploying becomes "starting").
 
 ## Which apps the worker may touch
 
@@ -101,7 +101,8 @@ Both run in the app's queue.
   testbed worker gets `WORKER_TESTBED=1` and `RAILWAY_TEST_PROJECTS` (the
   fixture's project id); in testbed mode without that list it refuses to
   start. It sends only the exact known Railway operations with exactly
-  their variables, on the fixture's project, and shows recorded cost and
+  their variables, on the fixture's project (deployments only after seeing
+  them listed there), and shows recorded cost and
   backup values (`lib/worker/source.ts`); anything else throws. Deploy
   into it with `bun src/deploy-dashboard.ts --pins <dir>/testbed.deploy.json`,
   check sign-up refusal with `otp-check <dir>`, and remove it with
