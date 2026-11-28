@@ -46,7 +46,7 @@ export async function createRequest(slug: string, action: Action, ownerUserId: s
   return id;
 }
 
-export type RequestView = { state: string; step: string | null; error: string | null; result: unknown };
+export type RequestView = { state: string; step: string | null; error: string | null; result: unknown; updatedAtMs: number };
 
 export async function readRequest(id: string): Promise<RequestView | null> {
   if (!/^[0-9a-f]{32}$/.test(id)) return null;
@@ -60,7 +60,7 @@ export async function readRequest(id: string): Promise<RequestView | null> {
     } catch {
       result = null;
     }
-    return { state: String(r.state), step: (r.step as string) || null, error: (r.error as string) || null, result };
+    return { state: String(r.state), step: (r.step as string) || null, error: (r.error as string) || null, result, updatedAtMs: Number(r.updatedAtMs) || 0 };
   } catch {
     return null;
   }

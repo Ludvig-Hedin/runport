@@ -6,6 +6,7 @@ import type { AppRow } from "@/lib/server/overview";
 import type { AppStatus } from "@/lib/server/status";
 import { ask, follow } from "./requests";
 import { ago, exactTime, money } from "./format";
+import { type Held, withHeld } from "./held";
 import { Toast, useToast } from "./toast";
 
 const STATUS: Record<AppStatus, { label: string; tone: string; hint?: string }> = {
@@ -20,16 +21,31 @@ const STATUS: Record<AppStatus, { label: string; tone: string; hint?: string }> 
 
 type Busy = { slug: string; action: "pause" | "resume" } | null;
 
+/** How long a result is held at most, while the page keeps asking for fresh status. */
+const HOLD_MS = 60_000;
+
 export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now: number }) {
   const router = useRouter();
-  const [rows, setRows] = useState(initialRows);
+  const [held, setHeld] = useState<Record<string, Held>>({});
   const [busy, setBusy] = useState<Busy>(null);
   const [rowError, setRowError] = useState<{ slug: string; message: string } | null>(null);
   const toast = useToast();
   const polls = useRef(0);
 
-  // Fresh server data replaces the local copy, for example after Try again.
-  useEffect(() => setRows(initialRows), [initialRows]);
+  const { rows, stillHeld } = withHeld(initialRows, held, Date.now());
+  const holding = Object.keys(stillHeld).length;
+
+  // Drop what the server has caught up with.
+  useEffect(() => {
+    if (Object.keys(held).length !== holding) setHeld(stillHeld);
+  }, [held, holding, stillHeld]);
+
+  // While a result is held, ask for fresh status every 3 seconds.
+  useEffect(() => {
+    if (!holding) return;
+    const t = setTimeout(() => router.refresh(), 3000);
+    return () => clearTimeout(t);
+  }, [holding, initialRows, router]);
 
   // While an app is deploying, check again every 8 seconds for up to 3 minutes.
   const deployingCount = rows.filter((r) => r.status === "deploying").length;
@@ -42,17 +58,15 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
     return () => clearTimeout(t);
   }, [deployingCount, rows, router]);
 
-  const setStatus = (slug: string, status: AppStatus) => setRows((all) => all.map((r) => (r.slug === slug ? { ...r, status } : r)));
-
   async function act(row: AppRow, action: "pause" | "resume") {
     setBusy({ slug: row.slug, action });
     setRowError(null);
     try {
       const result = await follow(await ask(row.slug, action));
       const stillStarting = result.state === "starting";
-      setStatus(row.slug, action === "pause" ? "paused" : stillStarting ? "deploying" : "live");
+      const status: AppStatus = action === "pause" ? "paused" : stillStarting ? "deploying" : "live";
+      setHeld((h) => ({ ...h, [row.slug]: { status, resultAtMs: result.updatedAtMs, untilMs: Date.now() + HOLD_MS } }));
       polls.current = 0;
-      // The worker has already written the app's new status: show it.
       router.refresh();
       toast.show(
         action === "pause" ? `${row.name} is paused.` : stillStarting ? `${row.name} is still starting. This page updates when it’s up.` : `${row.name} is running again.`,
@@ -189,12 +203,14 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
                     {mine ? "Pausing…" : "Pause"}
                   </button>
                 )}
-                {/* Delete is not part of this release. */}
-                <button type="button" className="db-btn db-btn-sm db-btn-ghost-danger" disabled aria-describedby={`soon-${row.slug}`}>
-                  Delete
-                </button>
-                <span id={`soon-${row.slug}`} className="db-app-soon">
-                  Delete is coming soon
+                {/* Delete is not part of this release. On a phone it keeps its own line in every state. */}
+                <span className="db-app-delete">
+                  <button type="button" className="db-btn db-btn-sm db-btn-ghost-danger" disabled aria-describedby={`soon-${row.slug}`}>
+                    Delete
+                  </button>
+                  <span id={`soon-${row.slug}`} className="db-app-soon">
+                    Delete is coming soon
+                  </span>
                 </span>
               </div>
             </li>

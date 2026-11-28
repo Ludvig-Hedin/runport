@@ -270,6 +270,14 @@
   color: var(--ink3);
   font-size: 13px;
 }
+/* Phone: Open, Pause/Resume (and "Paused") on the first line; Delete and its
+   note always on the second, so the row keeps its height in every state. */
+.db-app-delete {
+  display: flex;
+  flex-basis: 100%;
+  align-items: center;
+  gap: 8px;
+}
 .db-app-soon {
   color: var(--ink3);
   font-size: 13px;
@@ -289,13 +297,15 @@
     align-items: stretch;
     gap: 8px;
   }
+  /* The pill, then the hint on its own full-width line, always reserved, so
+     the hint never wraps beside the pill and the row never changes height. */
   .db-app-status {
     display: flex;
-    align-self: flex-start;
-    align-items: center;
-    gap: 8px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
   }
-  .db-app-hint { min-height: 0; }
+  .db-app-hint { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .db-app-stats {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
@@ -303,7 +313,8 @@
     justify-content: flex-end;
     row-gap: 6px;
   }
-  /* The note under the buttons, so the buttons keep the row compact. */
+  /* Desktop: Delete ends the button line; its note goes under the buttons. */
+  .db-app-delete { display: contents; }
   .db-app-soon { flex-basis: 100%; text-align: right; }
   .db-row-error {
     grid-column: 1 / -1;

@@ -104,7 +104,10 @@ await record({ webDomain, sinkHost: proxy.tcpProxyCreate.domain, sinkPort: proxy
 const sinkUp = Bun.spawn(["railway", "up", resolve(import.meta.dir, "..", "testbed", "sink"), "--path-as-root", "--project", projectId, "--environment", environmentId, "--service", sinkServiceId, "--detach"], { stdout: "ignore", stderr: "ignore" });
 if ((await sinkUp.exited) !== 0) throw new Error("Could not deploy the mail sink.");
 
-// 2. The throwaway app, with a fixture-only registry.
+// 2. The throwaway app, with a fixture-only registry. Railway tends to refuse
+// a second new project seconds after the first, so wait a little first (this
+// is a pause, not a retry: a refused create still stops and names the project).
+await Bun.sleep(30_000);
 await run(["bun", "src/dashboard-fixture.ts", "create", join(dir, "fixture")]);
 
 // 3. A pins file for deploy-dashboard.ts: everything isolated. The testbed

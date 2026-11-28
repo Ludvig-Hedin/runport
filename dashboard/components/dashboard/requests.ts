@@ -1,7 +1,7 @@
 // Asks the private worker to do something, then follows its progress. The
 // public dashboard only records the request; the worker does the work.
 
-export type RequestView = { state: string; step: string | null; error: string | null; result: unknown };
+export type RequestView = { state: string; step: string | null; error: string | null; result: unknown; updatedAtMs: number };
 
 export async function ask(slug: string, action: "pause" | "resume"): Promise<string> {
   const res = await fetch(`/api/apps/${encodeURIComponent(slug)}/request`, {

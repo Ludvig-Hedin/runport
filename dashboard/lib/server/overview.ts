@@ -20,6 +20,8 @@ export type AppRow = {
   costUsd: number | null;
   visitors: Visitors;
   git: GitInfo;
+  /** When the worker wrote this status (its clock). */
+  statusAtMs: number;
 };
 
 export function gitInfo(repoUrl: string | null | undefined): GitInfo {
@@ -52,6 +54,7 @@ export async function appRows(): Promise<AppRow[]> {
       costUsd: s.costUsd,
       visitors: await visitorsLast7Days(s.slug, s.analyticsSiteId),
       git: gitInfo(s.repoUrl),
+      statusAtMs: s.updatedAtMs,
     })),
   );
   return rows.sort((a, b) => a.name.localeCompare(b.name, "en"));
