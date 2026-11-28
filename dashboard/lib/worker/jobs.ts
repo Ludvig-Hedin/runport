@@ -164,7 +164,8 @@ export async function handleRequests(env: WorkerEnv): Promise<number> {
     took++;
     // Checked again right before it enters the queue: the write above may have been slow.
     if (tooOld(ask.createdAtMs)) {
-      await save(env, row.$id, { state: "refused", error: TOO_LATE });
+      // Kept in `taken` and retried until saved, so the row can't stay "running" with no job.
+      void forApp(env, ask.slug, () => saveFinal(env, row.$id, { state: "refused", error: TOO_LATE })).catch(() => {});
       continue;
     }
     void forApp(env, ask.slug, () => carryOut(env, row.$id, ask.slug, ask.action)).catch(() => {});
@@ -180,6 +181,21 @@ async function writeFreshStatus(env: WorkerEnv, slug: string): Promise<WorkerApp
     return fresh;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Writes the status recovery already read, trying again until it holds, so
+ * the result that follows never meets an older status in the browser.
+ */
+async function writeStatusUntilSaved(env: WorkerEnv, app: WorkerApp): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await writeAppStatus(env, app, undefined);
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, env.runtime.backoffMs?.(attempt) ?? backoff(attempt)));
+    }
   }
 }
 
@@ -227,7 +243,7 @@ export async function recoverStranded(env: WorkerEnv): Promise<number> {
     void forApp(env, slug, async () => {
       const app = await verifiedApp(env, slug).catch(() => null);
       const status = app?.status ?? null;
-      if (app) await writeFreshStatus(env, slug);
+      if (app) await writeStatusUntilSaved(env, app);
       const state =
         row.action === "pause" ? (status === "paused" ? "done" : "failed")
         : status === "live" || status === "sleeping" ? "done"

@@ -299,6 +299,31 @@ test("recovery writes the app's status before it publishes the result", async ()
   expect(order.filter((x, i) => x !== order[i - 1])).toEqual(["status:deploying", "request:starting"]);
 });
 
+test("recovery publishes its result only after the status it read is saved, even when status writes fail at first", async () => {
+  const w = await world([dep(PA, "a1", "SUCCESS"), dep(PB, "b1", "DEPLOYING")]);
+  const order: string[] = [];
+  let failures = 0;
+  const realSend = w.dash.api.send;
+  w.dash.api.send = async (method, path, body) => {
+    const data = (body as { data?: Record<string, unknown> })?.data ?? {};
+    if (path.includes("/app_status/") && data.status) {
+      if (failures < 2) {
+        failures++;
+        throw new Error("Appwrite is busy");
+      }
+      order.push(`status:${data.status}`);
+    }
+    if (path.includes("/requests/") && data.state) order.push(`request:${data.state}`);
+    return realSend(method, path, body);
+  };
+  w.dash.table("requests").set("d", { $id: "d", slug: "beta", action: "resume", state: "running", updatedAtMs: "1" });
+  await recoverStranded(w.env);
+  await settle(w.env);
+  expect(failures).toBe(2);
+  expect(order.filter((x, i) => x !== order[i - 1])).toEqual(["status:deploying", "request:starting"]);
+  expect(w.dash.table("app_status").get("beta")?.status).toBe("deploying");
+});
+
 test("a final result is written again until it holds", async () => {
   const w = await world();
   let failures = 0;
