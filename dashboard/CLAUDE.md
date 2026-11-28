@@ -20,12 +20,21 @@ branch `dashboard-app-delete` and is not part of this release. Built from
   create), `app_status` and `platform` (owner may read). Nobody else, signed
   in or not, can read or write them.
 - `runport-ops` project (only the worker and the Mac can open it): the pinned
-  app list `apps`, `app_locks` (one action per app at a time; renewed every
-  20 s, released only by its holder; an expired lock is taken over through
-  one atomically created takeover row), `request_claims` (each request runs
-  once; a claim older than a minute on a still-queued request closes it as
-  not run), `used_proofs`, `app_state` (an app paused by the dashboard and
-  the deployment that served; removed once the app serves again).
+  app list `apps`, `worker_state` (the current worker generation),
+  `used_proofs`, `app_state` (an app paused by the dashboard and the
+  deployment that served; removed once the app serves again). The old
+  `app_locks` and `request_claims` tables are no longer used.
+
+## One writer
+
+Appwrite 2.6.1 has no compare-and-set, so the worker uses no lock rows.
+Exactly one worker process writes: the service runs one replica with no
+overlap, and each process writes a fresh generation id to `worker_state` at
+start and checks it before every Railway change and every table write
+(`lib/worker/fence.ts`); a replaced process stops. Inside the process each
+app has an in-memory queue (`forApp` in `lib/worker/ops.ts`): its actions,
+its status write and its pause-record cleanup run one at a time, and
+different apps run side by side.
 
 `test/public-boundary.test.ts` fails if public code calls Railway, holds any
 Appwrite key, reads a worker credential, imports worker modules, or if the
@@ -51,13 +60,15 @@ once. Known limit: someone controlling the running public code while the
 owner uses it sees the owner's session.
 
 The worker refuses a request older than 2 minutes when it first sees it,
-and checks again right before acting (after the proof, the JWT check, the
-move to "running" and taking the app lock) that it is at most 2.5 minutes
-old. The browser follows a request until the worker reports done, failed or
-refused, keeps waiting through failed status checks, and only says "Nothing
-was changed" for a request still queued after 4 minutes. A request left
-"running" by a worker that stopped (no update for a minute, no live app
-lock) is closed by a recovery pass from Railway's view of the app.
+and accepts it (moves it to "running") only if it is at most 2.5 minutes
+old; once accepted it runs, even if it waits behind its own app. Running
+requests beat every 10 s. The browser follows a request until it is done,
+"starting" (resumed but not up yet; the page says so and keeps refreshing),
+failed or refused, keeps waiting through failed status checks, and only says
+"Nothing was changed" for a request still queued after 4 minutes. A request
+left "running" with no sign of life for a minute (a stopped worker) is
+closed from Railway's view of the app; a Resume whose app is still
+deploying becomes "starting", never "done".
 
 ## Which apps the worker may touch
 
@@ -73,7 +84,7 @@ cancelled), then cancels builds, stops serving deployments, removes a
 sleeping one, and re-checks. A paused app with a newer failed deploy still
 shows Paused. Resume refuses while another version is starting, redeploys
 exactly the saved deployment, and clears the record only once it serves.
-Both run under the app lock.
+Both run in the app's queue.
 
 ## Deploy and test
 
@@ -87,9 +98,11 @@ Both run under the app lock.
   `bun src/dashboard-testbed.ts create <new dir>` makes its own Railway
   project (web, worker, a mail sink that cannot deliver), its own Appwrite
   projects and a throwaway fixture app with a fixture-only registry. The
-  testbed worker gets `RAILWAY_TEST_PROJECTS` (the fixture's project id):
-  it then reaches only that project, by id, and shows recorded cost and
-  backup values (`lib/worker/source.ts`); any other Railway call throws. Deploy
+  testbed worker gets `WORKER_TESTBED=1` and `RAILWAY_TEST_PROJECTS` (the
+  fixture's project id); in testbed mode without that list it refuses to
+  start. It sends only the exact known Railway operations with exactly
+  their variables, on the fixture's project, and shows recorded cost and
+  backup values (`lib/worker/source.ts`); anything else throws. Deploy
   into it with `bun src/deploy-dashboard.ts --pins <dir>/testbed.deploy.json`,
   check sign-up refusal with `otp-check <dir>`, and remove it with
   `remove <dir>` (removes only what it recorded making).
