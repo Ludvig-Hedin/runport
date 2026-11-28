@@ -24,7 +24,8 @@ export async function railwayApi<T>(query: string, variables: object): Promise<T
  * Railway now and then refuses a new project for a moment: try again a few
  * times. Before each retry, look the project up by its unique name, in case
  * the refused attempt made it after all; then that one is used (and the
- * caller records it), never a second one.
+ * caller records it), never a second one. Railway's API has no project name
+ * filter, so the lookup lists names in Runport's own workspace (names only).
  */
 export async function createRailwayProject(name: string, workspaceId: string): Promise<{ id: string; environmentId: string }> {
   type Created = { id: string; name?: string; environments: { edges: { node: { id: string; name: string } }[] } };
@@ -40,7 +41,8 @@ export async function createRailwayProject(name: string, workspaceId: string): P
   };
   for (let attempt = 1; ; attempt++) {
     if (attempt > 1) {
-      const made = await byName().catch(() => null);
+      // A failed or ambiguous lookup stops here (it throws): never create twice.
+      const made = await byName();
       if (made) return production(made);
     }
     try {

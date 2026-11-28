@@ -79,7 +79,5 @@ export const OPS_TABLES: TableSpec[] = [
   },
   // One row per owner proof the worker has used, so none works twice.
   { id: "used_proofs", name: "Used proofs", columns: [text("usedAtMs", 16, true)] },
-  // The current worker generation: only the process holding it may write.
-  { id: "worker_state", name: "Worker state", columns: [text("gen", 32, true), text("startedAtMs", 16, true)] },
   { id: "app_state", name: "App state", columns: [text("slug", 64, true), text("pausedDeploymentId", 64), text("pausedAt", 32)] },
 ];

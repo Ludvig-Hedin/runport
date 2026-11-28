@@ -61,15 +61,14 @@ export function testbedSource(gql: Gql, projectIds: string[]): RailwaySource {
 export class OutOfScope extends SafeError {}
 
 const normal = (doc: string) => doc.replace(/\s+/g, " ").trim();
-/** Looks up which project a deployment belongs to. Only the guard sends it. */
-const DEPLOYMENT_PROJECT = `query($id: String!) { deployment(id: $id) { projectId } }`;
 
 type Rule = { vars: string[]; project?: string; deployment?: string };
 /**
  * The only Railway operations a testbed worker may send: exactly these
  * documents (compared whole, whitespace aside) with exactly these variables.
  * `project` names the variable that must be an allowed project id;
- * `deployment` names one whose deployment must belong to an allowed project.
+ * `deployment` names one that must be a deployment this guard has already
+ * seen listed for an allowed project (or created there by a redeploy).
  */
 const RULES = new Map<string, Rule>([
   [normal(PROJECT_BY_ID), { vars: ["id"], project: "id" }],
@@ -83,23 +82,32 @@ const RULES = new Map<string, Rule>([
 
 /**
  * Wraps the worker's Railway access so it only reaches the given projects.
- * Anything that is not one of the known operations, has other variables, or
- * names any other project or another project's deployment is refused before
- * it is sent.
+ * Anything that is not one of the known operations, has other variables,
+ * names another project, or names a deployment not seen listed for an
+ * allowed project is refused before anything is sent. It never looks a
+ * deployment up just to check it.
  */
 export function scopedGql(inner: Gql, allowedProjectIds: string[]): Gql {
   const allowed = new Set(allowedProjectIds.map((id) => id.trim()).filter(Boolean));
   if (!allowed.size) throw new OutOfScope("A testbed worker needs at least one project it may use.");
+  const known = new Set<string>();
   return async <T>(query: string, variables: Record<string, unknown> = {}): Promise<T> => {
-    const rule = RULES.get(normal(query));
+    const doc = normal(query);
+    const rule = RULES.get(doc);
     if (!rule) throw new OutOfScope("The testbed may not make that Railway call.");
     const keys = Object.keys(variables).sort();
     if (keys.join() !== [...rule.vars].sort().join() || keys.some((k) => typeof variables[k] !== "string")) throw new OutOfScope("Unexpected Railway call variables.");
     if (rule.project && !allowed.has(variables[rule.project] as string)) throw new OutOfScope("The testbed may not read another Railway project.");
-    if (rule.deployment) {
-      const found = await inner<{ deployment: { projectId: string } | null }>(DEPLOYMENT_PROJECT, { id: variables[rule.deployment] as string });
-      if (!found.deployment || !allowed.has(found.deployment.projectId)) throw new OutOfScope("The testbed may not touch a deployment of another Railway project.");
+    if (rule.deployment && !known.has(variables[rule.deployment] as string)) throw new OutOfScope("The testbed may only touch deployments of its own projects.");
+    const out = await inner<T>(query, variables);
+    // Remember the deployments of allowed projects, and new ones made from them.
+    if (doc === normal(OPS.deployments)) {
+      for (const e of (out as { deployments?: { edges?: { node: { id: string } }[] } }).deployments?.edges ?? []) known.add(e.node.id);
     }
-    return inner<T>(query, variables);
+    if (doc === normal(OPS.redeploy)) {
+      const id = (out as { deploymentRedeploy?: { id: string } }).deploymentRedeploy?.id;
+      if (id) known.add(id);
+    }
+    return out;
   };
 }

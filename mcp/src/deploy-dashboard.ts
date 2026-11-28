@@ -88,8 +88,9 @@ try {
   const makeKey = (project: string, name: string, scopes: string[]) =>
     consoleCall<{ secret: string }>("POST", `/projects/${project}/keys`, { keyId: "unique()", name, scopes, expire: null }).then((k) => k.secret);
   const AUTH_METHODS = ["email-otp", "email-password", "magic-url", "anonymous", "invites", "phone"];
+  // All methods at once, so a new project's sign-in is open for one round trip at most.
   const setAuth = async (project: string, enabled: Record<string, boolean>) => {
-    for (const [method, on] of Object.entries(enabled)) await consoleCall("PATCH", `/projects/${project}/auth/${method}`, { enabled: on });
+    await Promise.all(Object.entries(enabled).map(([method, on]) => consoleCall("PATCH", `/projects/${project}/auth/${method}`, { enabled: on })));
   };
   type Key = { $id: string; name: string; secret: string };
   const keysOf = async (project: string) => (await consoleCall<{ keys: Key[] }>("GET", `/projects/${project}/keys`)).keys;
@@ -240,6 +241,19 @@ await dropVars(pins.workerServiceId, test ? ["RUNPORT_APP_KEYS"] : ["RUNPORT_APP
 const instance = (s: string, i: Record<string, unknown>) =>
   railwayApi("mutation($s: String!, $e: String!, $i: ServiceInstanceUpdateInput!) { serviceInstanceUpdate(serviceId: $s, environmentId: $e, input: $i) }", { s, e: pins.environmentId, i });
 await instance(pins.serviceId, { sleepApplication: true });
+// The worker's volume: Railway never runs two deployments of a service with
+// a volume at the same time, and the worker holds a lock on a file there
+// (dashboard/lib/worker/single.ts). It stores only that lock file.
+type Volumes = { project: { volumes: { edges: { node: { id: string; volumeInstances: { edges: { node: { serviceId: string | null; environmentId: string; mountPath: string } }[] } } }[] } } };
+const vols = await railwayApi<Volumes>(
+  "query($p: String!) { project(id: $p) { volumes { edges { node { id volumeInstances { edges { node { serviceId environmentId mountPath } } } } } } } }",
+  { p: pins.projectId },
+);
+const onWorker = vols.project.volumes.edges.flatMap((v) => v.node.volumeInstances.edges).filter((i) => i.node.serviceId === pins.workerServiceId && i.node.environmentId === pins.environmentId);
+if (!onWorker.length) {
+  await railwayApi("mutation($i: VolumeCreateInput!) { volumeCreate(input: $i) { id } }", { i: { projectId: pins.projectId, environmentId: pins.environmentId, serviceId: pins.workerServiceId, mountPath: "/data" } });
+  console.log("worker volume attached");
+}
 // One worker instance, always on, no web build, no overlap between deploys.
 await instance(pins.workerServiceId, { sleepApplication: false, numReplicas: 1, overlapSeconds: 0, buildCommand: "echo worker-needs-no-build", startCommand: "bun worker/main.ts", restartPolicyType: "ALWAYS" });
 const workerDomains = await railwayApi<{ serviceInstance: { domains: { serviceDomains: { domain: string }[]; customDomains: { domain: string }[] } } | null }>(

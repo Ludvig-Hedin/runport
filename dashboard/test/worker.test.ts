@@ -2,8 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { type Deployment, type Gql, OPS } from "../lib/ops/hosting";
 import { seal } from "../lib/ops/sealed";
-import { claimGeneration, fencedGql, Replaced } from "../lib/worker/fence";
-import { ACT_DEADLINE_MS, handleRequests, recoverStranded, refreshStatus, STRANDED_MS } from "../lib/worker/jobs";
+import { ACT_DEADLINE_MS, handleRequests, recoverStranded, refreshStatus } from "../lib/worker/jobs";
 import { forApp, newRuntime, settle, type WorkerEnv } from "../lib/worker/ops";
 import { PROJECT_BY_ID } from "../lib/worker/railway";
 import { OutOfScope, scopedGql, testbedSource } from "../lib/worker/source";
@@ -78,12 +77,11 @@ async function world(deps: Dep[] = [dep(PA, "a1", "SUCCESS"), dep(PB, "b1", "SUC
       railwayProjectId: id, environmentId: "env", serviceId: `svc-${id}`, appwriteProjectId: `${slug}-aw`, analyticsSiteId: null,
     });
   }
-  const fence = await claimGeneration(ops.api);
-  const gql = fencedGql(scopedGql(railway.gql, [PA, PB]), fence);
+  const gql = scopedGql(railway.gql, [PA, PB]);
   const env: WorkerEnv = {
     endpoint: "https://appwrite.test/v1", workspaceId: "ws", owners: "owner@example.test",
     gql, source: testbedSource(gql, [PA, PB]), dash: dash.api, ops: ops.api, requestKey: privateKey,
-    fence, runtime: { ...newRuntime(), resumeWaitMs: opts.resumeWaitMs },
+    runtime: { ...newRuntime(), resumeWaitMs: opts.resumeWaitMs },
   };
   // The JWT check asks Appwrite who the JWT belongs to.
   globalThis.fetch = (async () => Response.json({ $id: "owner-id", email: "owner@example.test", emailVerification: true })) as unknown as typeof fetch;
@@ -99,7 +97,7 @@ const state = (w: Awaited<ReturnType<typeof world>>, id: string) => w.dash.table
 // --- 1. A testbed worker only reaches its own fixture projects -----------------
 
 test("the testbed guard allows only the known operations, with exactly their variables, on allowed projects", async () => {
-  const { gql } = fakeRailway([dep(PA, "a1", "SUCCESS"), dep(PROD, "p1", "SUCCESS")]);
+  const { gql, calls } = fakeRailway([dep(PA, "a1", "SUCCESS"), dep(PROD, "p1", "SUCCESS")]);
   const scoped = scopedGql(gql, [PA]);
   const refused = [
     [`query($w: String!) { workspace(workspaceId: $w) { projects { edges { node { id } } } } }`, { w: "ws" }],
@@ -117,7 +115,12 @@ test("the testbed guard allows only the known operations, with exactly their var
   ] as const;
   for (const [query, vars] of refused) await expect(scoped(query, vars as Record<string, unknown>)).rejects.toBeInstanceOf(OutOfScope);
   expect(await scoped(PROJECT_BY_ID, { id: PA })).toBeTruthy();
+  // A deployment can be touched only after it was seen listed for an allowed project.
+  await expect(scoped(OPS.stop, { id: "a1" })).rejects.toBeInstanceOf(OutOfScope);
+  await scoped(OPS.deployments, { p: PA, e: "env", s: "svc" });
   expect(await scoped(OPS.stop, { id: "a1" })).toBeTruthy();
+  // It never looked a deployment up by id just to check it.
+  expect(calls.some((c) => c.query.includes("deployment(id"))).toBe(false);
 });
 
 test("testbed mode with no project list refuses to start instead of reading production", () => {
@@ -158,18 +161,48 @@ test("a whole testbed refresh, Pause and Resume only ever reach the fixture proj
   expect(w.railway.calls.some((c) => c.query.includes("deploymentRedeploy"))).toBe(true);
 });
 
-// --- 2. One writer: a replaced worker stops before it changes anything ----------
+// --- 2. One process: request handling inside it ------------------------------
 
-test("a worker replaced by a newer generation stops before any change", async () => {
+test("a request is taken only once running is saved; an unclear write is read back", async () => {
   const w = await world();
-  await claimGeneration(w.ops.api); // a new worker starts
-  await expect(w.env.fence.check()).rejects.toBeInstanceOf(Replaced);
   request(w, "p", "alpha", "pause");
-  await expect(handleRequests(w.env)).rejects.toBeInstanceOf(Replaced);
-  expect(state(w, "p").state).toBe("queued");
-  await expect(w.env.gql(OPS.stop, { id: "a1" })).rejects.toBeInstanceOf(Replaced);
+  // The "running" write fails outright: the request is not taken and nothing runs.
+  const realSend = w.dash.api.send;
+  w.dash.api.send = async () => { throw new Error("network"); };
+  await handleRequests(w.env);
+  w.dash.api.send = realSend;
+  expect(w.env.runtime.taken.has("p")).toBe(false);
+  await settle(w.env);
   expect(w.railway.calls.some((c) => c.query.startsWith("mutation"))).toBe(false);
-  expect(w.railway.list.find((d) => d.id === "a1")!.deploymentStopped).toBe(false);
+  // The write landed but its answer was lost: read back, taken, and it runs.
+  request(w, "q", "alpha", "pause");
+  w.dash.api.send = async (method, path, body) => {
+    await realSend(method, path, body);
+    if ((body as { data?: { state?: string } })?.data?.state === "running") throw new Error("lost answer");
+    return null as never;
+  };
+  await handleRequests(w.env);
+  w.dash.api.send = realSend;
+  expect(w.env.runtime.taken.has("q")).toBe(true);
+  await settle(w.env);
+  expect(state(w, "q").state).toBe("done");
+});
+
+test("the app's new status is written before the result, and nothing overwrites the result", async () => {
+  const w = await world();
+  const order: string[] = [];
+  const realSend = w.dash.api.send;
+  w.dash.api.send = async (method, path, body) => {
+    const data = (body as { data?: Record<string, unknown> })?.data ?? {};
+    if (path.includes("/app_status/") && data.status) order.push(`status:${data.status}`);
+    if (path.includes("/requests/") && data.state) order.push(`request:${data.state}`);
+    return realSend(method, path, body);
+  };
+  request(w, "p", "alpha", "pause");
+  await handleRequests(w.env);
+  await settle(w.env);
+  // (A first status write may be tried twice: update, then create.)
+  expect(order.filter((x, i) => x !== order[i - 1])).toEqual(["request:running", "status:paused", "request:done"]);
 });
 
 test("work for one app runs one job at a time; different apps run side by side", async () => {
@@ -229,21 +262,22 @@ test("a request older than the deadline when the worker first takes it is refuse
 
 // --- 3. Recovery -------------------------------------------------------------
 
-test("recovery finishes requests a stopped worker left running, from Railway's view", async () => {
+test("recovery settles rows a worker that ended left running, from Railway's view, without holding up the loop", async () => {
   const w = await world([dep(PA, "a1", "SUCCESS", true), dep(PB, "b1", "DEPLOYING")]);
   w.ops.table("app_state").set("alpha", { $id: "alpha", slug: "alpha", pausedDeploymentId: "a1", pausedAt: "x" });
-  const old = String(realNow() - STRANDED_MS - 1000);
+  const before = String(w.env.runtime.startedAtMs - 1000);
   const t = w.dash.table("requests");
-  t.set("p", { $id: "p", slug: "alpha", action: "pause", state: "running", updatedAtMs: old });
-  t.set("r", { $id: "r", slug: "alpha", action: "resume", state: "running", updatedAtMs: old });
-  t.set("d", { $id: "d", slug: "beta", action: "resume", state: "running", updatedAtMs: old });
-  t.set("young", { $id: "young", slug: "alpha", action: "pause", state: "running", updatedAtMs: String(realNow()) });
-  t.set("mine", { $id: "mine", slug: "alpha", action: "pause", state: "running", updatedAtMs: old });
-  w.env.runtime.taken.add("mine"); // this process is still on it
+  t.set("p", { $id: "p", slug: "alpha", action: "pause", state: "running", updatedAtMs: before });
+  t.set("r", { $id: "r", slug: "alpha", action: "resume", state: "running", updatedAtMs: before });
+  t.set("d", { $id: "d", slug: "beta", action: "resume", state: "running", updatedAtMs: before });
+  t.set("mine", { $id: "mine", slug: "alpha", action: "pause", state: "running", updatedAtMs: String(w.env.runtime.startedAtMs + 10) });
+  // Returns at once: the work sits in each app's queue.
   expect(await recoverStranded(w.env)).toBe(3);
+  await settle(w.env);
   expect(state(w, "p").state).toBe("done"); // the app is paused
   expect(state(w, "r").state).toBe("failed"); // it is not running
   expect(state(w, "d").state).toBe("starting"); // deploying is not a finished resume
-  expect(state(w, "young").state).toBe("running");
-  expect(state(w, "mine").state).toBe("running");
+  expect(state(w, "mine").state).toBe("running"); // written by this process
+  // Each is settled once.
+  expect(await recoverStranded(w.env)).toBe(0);
 });

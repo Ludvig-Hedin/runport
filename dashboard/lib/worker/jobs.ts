@@ -1,6 +1,5 @@
 import { SafeError, safeMessage } from "../ops/errors";
 import { checkRequest, type JwtUser, MAX_REQUEST_AGE_MS, type RequestRow } from "../ops/request-auth";
-import { Replaced } from "./fence";
 import { PLATFORM_PROJECTS } from "./railway";
 import { clearServedPauseRecord, forApp, isBusy, pauseApp, resolveApps, resumeApp, verifiedApp, type WorkerApp, type WorkerEnv } from "./ops";
 import { q, rows } from "./rows";
@@ -42,7 +41,6 @@ export async function refreshStatus(env: WorkerEnv): Promise<void> {
   facts.mailUp = await env.source.mailUp(projects).then((up) => (up === null ? null : up ? "1" : "0"), () => null);
 
   const apps = await resolveApps(env, projects);
-  await env.fence.check();
   const appTable = rows(env.dash, "app_status");
   const known = new Set<string>();
   for (const app of apps) {
@@ -100,12 +98,24 @@ function jwtChecker(env: WorkerEnv) {
  * (components/dashboard/requests.ts, EXPIRED_AFTER_MS).
  */
 export const ACT_DEADLINE_MS = MAX_REQUEST_AGE_MS + 30_000;
-/** A running request with no sign of life for this long belongs to a worker that stopped. */
-export const STRANDED_MS = 60 * 1000;
-/** How often a running request shows it is still being worked on. */
-const HEARTBEAT_MS = 10 * 1000;
 
 const TOO_LATE = "The request waited too long, so it was not carried out. Nothing was changed.";
+
+type Result = { state: string; error: string | null };
+
+/** Writes a request's state. If the write's outcome is unclear, reads the row back: true only if it holds. */
+async function save(env: WorkerEnv, id: string, data: Record<string, unknown> & { state: string }): Promise<boolean> {
+  const table = rows(env.dash, "requests");
+  try {
+    await table.update(id, { ...data, updatedAtMs: String(Date.now()) });
+    return true;
+  } catch {
+    const now = await table.get(id).catch(() => null);
+    return now?.state === data.state;
+  }
+}
+
+const tooOld = (createdAtMs: number) => Date.now() - Number(createdAtMs) > ACT_DEADLINE_MS;
 
 /**
  * Takes queued requests, oldest first: checks each, then hands it to its
@@ -119,12 +129,6 @@ export async function handleRequests(env: WorkerEnv): Promise<number> {
   for (const r of queued) {
     const row = r as unknown as RequestRow;
     if (env.runtime.taken.has(row.$id)) continue;
-    env.runtime.taken.add(row.$id);
-    took++;
-    const set = async (data: Record<string, unknown>) => {
-      await env.fence.check();
-      await table.update(row.$id, { ...data, updatedAtMs: String(Date.now()) });
-    };
     const verdict = await checkRequest(row, {
       privateKeyPem: env.requestKey,
       verifyJwt: jwtChecker(env),
@@ -134,71 +138,84 @@ export async function handleRequests(env: WorkerEnv): Promise<number> {
     });
     // The sealed proof is wiped whatever the verdict; it also works only once.
     if (!verdict.ok) {
-      await set({ sealed: null, state: "refused", error: verdict.reason });
+      await save(env, row.$id, { sealed: null, state: "refused", error: verdict.reason });
       continue;
     }
     const ask = verdict.request;
-    if (Date.now() - Number(ask.createdAtMs) > ACT_DEADLINE_MS) {
-      await set({ sealed: null, state: "refused", error: TOO_LATE });
+    if (tooOld(ask.createdAtMs)) {
+      await save(env, row.$id, { sealed: null, state: "refused", error: TOO_LATE });
       continue;
     }
-    await set({ sealed: null, state: "running", error: null });
-    void forApp(env, ask.slug, () => carryOut(env, row.$id, ask.slug, ask.action, set)).catch((error) => {
-      if (error instanceof Replaced) env.runtime.replaced = true;
-    });
+    // Taken only once "running" is really saved; otherwise the next pass sees
+    // it again (and refuses it, as its proof is used).
+    if (!(await save(env, row.$id, { sealed: null, state: "running", error: null }))) continue;
+    env.runtime.taken.add(row.$id);
+    took++;
+    // Checked again right before it enters the queue: the write above may have been slow.
+    if (tooOld(ask.createdAtMs)) {
+      await save(env, row.$id, { state: "refused", error: TOO_LATE });
+      continue;
+    }
+    void forApp(env, ask.slug, () => carryOut(env, row.$id, ask.slug, ask.action)).catch(() => {});
   }
   return took;
 }
 
-async function carryOut(env: WorkerEnv, _id: string, slug: string, action: string, set: (data: Record<string, unknown>) => Promise<void>): Promise<void> {
-  // Signs of life while it runs, so recovery never takes it for stranded.
-  const beat = setInterval(() => void set({}).catch(() => {}), HEARTBEAT_MS);
+/**
+ * Carries out one request in its app's queue. The app's new status is
+ * written first, then the result is published once; nothing is written to
+ * the request after that, so a later failure can never overwrite it.
+ */
+async function carryOut(env: WorkerEnv, id: string, slug: string, action: string): Promise<void> {
+  let result: Result;
   try {
     const app = await verifiedApp(env, slug);
-    let outcome: "done" | "starting" = "done";
-    if (action === "pause") await pauseApp(env, app);
-    else if (action === "resume") outcome = (await resumeApp(env, app)) === "starting" ? "starting" : "done";
-    else throw new SafeError("Unknown action.");
-    clearInterval(beat);
-    await set({ state: outcome, error: null });
-    // The app's own status, written in its queue, right after the action.
-    const fresh = (await resolveApps(env)).find((a) => a.pins.slug === slug);
-    if (fresh) await writeAppStatus(env, fresh, undefined).catch(() => {});
+    if (action === "pause") {
+      await pauseApp(env, app);
+      result = { state: "done", error: null };
+    } else if (action === "resume") {
+      result = { state: (await resumeApp(env, app)) === "starting" ? "starting" : "done", error: null };
+    } else throw new SafeError("Unknown action.");
   } catch (error) {
-    clearInterval(beat);
-    if (error instanceof Replaced) throw error;
-    await set({ state: "failed", error: safeMessage(error) });
+    result = { state: "failed", error: safeMessage(error) };
   }
+  // Status before result: the browser reloads the page as soon as it sees the result.
+  try {
+    const fresh = (await resolveApps(env)).find((a) => a.pins.slug === slug);
+    if (fresh) await writeAppStatus(env, fresh, undefined);
+  } catch {
+    // The regular refresh writes it within 30 s.
+  }
+  await save(env, id, result);
 }
 
 /**
- * Finishes requests left "running" by a worker that stopped mid-action: no
- * sign of life for a minute and not taken by this process (whose running
- * requests beat every 10 s). It asks Railway how the app is now: a resume
+ * Finishes requests a worker that has ended left "running". No other worker
+ * can exist (single.ts), so any "running" row last written before this
+ * process started is abandoned. Each is settled in its app's queue, from
+ * Railway's view of the app, without holding up the main loop; a resume
  * whose app is still deploying is "starting", never "done".
  */
 export async function recoverStranded(env: WorkerEnv): Promise<number> {
-  const table = rows(env.dash, "requests");
-  const running = await table.list([q.equal("state", ["running"]), q.limit(25)]);
-  let fixed = 0;
+  const running = await rows(env.dash, "requests").list([q.equal("state", ["running"]), q.limit(25)]);
+  let found = 0;
   for (const row of running) {
-    if (env.runtime.taken.has(row.$id) || Date.now() - Number(row.updatedAtMs) < STRANDED_MS) continue;
+    if (env.runtime.taken.has(row.$id) || Number(row.updatedAtMs) >= env.runtime.startedAtMs) continue;
+    env.runtime.taken.add(row.$id);
+    found++;
     const slug = String(row.slug);
-    await forApp(env, slug, async () => {
+    void forApp(env, slug, async () => {
       const status = await verifiedApp(env, slug).then((a) => a.status, () => null);
       const state =
         row.action === "pause" ? (status === "paused" ? "done" : "failed")
         : status === "live" || status === "sleeping" ? "done"
         : status === "deploying" ? "starting"
         : "failed";
-      await env.fence.check();
-      await table.update(row.$id, {
+      await save(env, row.$id, {
         state,
         error: state === "failed" ? `The worker stopped while doing this. The app is now ${status ?? "unknown"}; check it and try again.` : null,
-        updatedAtMs: String(Date.now()),
       });
-    });
-    fixed++;
+    }).catch(() => {});
   }
-  return fixed;
+  return found;
 }

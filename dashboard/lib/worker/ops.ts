@@ -4,13 +4,12 @@ import { type Gql, deployments, hostingStatus, type HostingStatus, isServing, ty
 import { checkPins, duplicateSlugs } from "../ops/pins";
 import { PLATFORM_PROJECTS, type RailwayProject } from "./railway";
 import { type Row, rows } from "./rows";
-import type { Fence } from "./fence";
 import type { RailwaySource } from "./source";
 
 // The worker's actions on apps: status, pause and resume. It runs only in the
 // private worker service, which holds the Railway token and the key to the
 // private "runport-ops" project (pins, pause records, used proofs). Exactly
-// one worker process writes (lib/worker/fence.ts), and within it every
+// one worker process exists (lib/worker/single.ts), and within it every
 // action, and every status write, for one app runs one at a time.
 // Delete is not part of this release.
 
@@ -27,8 +26,6 @@ export type WorkerEnv = {
   ops: AppwriteApi;
   /** Private key that opens sealed owner requests. */
   requestKey: string;
-  /** This process's generation: checked before every write. */
-  fence: Fence;
   /** In-memory state of this one process. */
   runtime: Runtime;
 };
@@ -40,13 +37,13 @@ export type Runtime = {
   busy: Map<string, number>;
   /** Requests this process has taken. */
   taken: Set<string>;
-  /** Set once a newer worker generation was found: this process must stop. */
-  replaced: boolean;
+  /** When this process started: a "running" request older than this was left by a worker that ended. */
+  startedAtMs: number;
   /** Tests only: a shorter Resume wait. */
   resumeWaitMs?: number;
 };
 
-export const newRuntime = (): Runtime => ({ queues: new Map(), busy: new Map(), taken: new Set(), replaced: false });
+export const newRuntime = (startedAtMs = Date.now()): Runtime => ({ queues: new Map(), busy: new Map(), taken: new Set(), startedAtMs });
 
 export type AppPins = {
   slug: string; name: string; repoUrl: string | null; workspaceId: string;
@@ -117,8 +114,8 @@ export async function verifiedApp(env: WorkerEnv, slug: string): Promise<WorkerA
 
 /**
  * Runs `fn` after everything already queued for the app. Different apps run
- * side by side. Only this process writes (see fence.ts), so this queue is
- * the whole lock: no lock rows, no read-then-write races between workers.
+ * side by side. No other worker process can exist (single.ts), so this
+ * queue is the whole lock: no lock rows, no races between workers.
  */
 export function forApp<T>(env: WorkerEnv, slug: string, fn: () => Promise<T>): Promise<T> {
   const { queues, busy } = env.runtime;
@@ -148,7 +145,6 @@ export async function pauseApp(env: WorkerEnv, app: WorkerApp): Promise<void> {
   const state = rows(env.ops, "app_state");
   const slug = app.pins.slug;
   const save = async (deploymentId: string | null) => {
-    await env.fence.check();
     await state.upsert(slug, { slug, pausedDeploymentId: deploymentId, pausedAt: new Date().toISOString() });
   };
   const stopped = await stopHosting(env.gql, toPins(app.pins), { beforeStop: (serving) => save(serving.id) });
@@ -172,10 +168,7 @@ export async function resumeApp(env: WorkerEnv, app: WorkerApp, waitMs = env.run
   const started = await resumeHosting(env.gql, toPins(app.pins), (row?.pausedDeploymentId as string | null) ?? null);
   const result = started.already ? "serving" : await waitUntilServing(env.gql, toPins(app.pins), started.id, { timeoutMs: waitMs });
   if (result === "failed") throw new SafeError("Railway could not start the paused version. It is still saved, so you can try Resume again.");
-  if (result === "serving") {
-    await env.fence.check();
-    await state.remove(app.pins.slug);
-  }
+  if (result === "serving") await state.remove(app.pins.slug);
   return result;
 }
 
@@ -188,7 +181,6 @@ export function clearServedPauseRecord(env: WorkerEnv, app: WorkerApp): Promise<
     const state = rows(env.ops, "app_state");
     if (!(await state.get(app.pins.slug))) return;
     if (!(await deployments(env.gql, toPins(app.pins))).some(isServing)) return;
-    await env.fence.check();
     await state.remove(app.pins.slug);
   });
 }
