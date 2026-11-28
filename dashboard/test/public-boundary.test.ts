@@ -26,7 +26,7 @@ test("the public app has code to check", () => {
 
 for (const [what, pattern] of [
   ["the Railway API", /backboard\.railway|RAILWAY_API_TOKEN|RAILWAY_WORKSPACE_ID/],
-  ["the per-app keys", /RUNPORT_APP_KEYS|OPS_KEY|DASHBOARD_WORKER_KEY/],
+  ["the worker's keys", /RUNPORT_APP_KEYS|OPS_KEY|DASHBOARD_WORKER_KEY|WORKER_REQUEST_KEY|privateDecrypt|unseal/],
   ["the worker's modules", /lib\/worker|worker\/main|lib\/ops\/(delete-flow|hosting|backup|restore)/],
   ["project-level Appwrite writes", /\/project\/(services|keys)|"\/project"/],
 ] as const) {

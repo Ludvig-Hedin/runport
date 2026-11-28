@@ -22,6 +22,8 @@ export type WorkerEnv = {
   /** The private ops project: pins, delete records, leases, pause records, backups. */
   ops: AppwriteApi;
   appKeys: Record<string, { read: string; write: string }>;
+  /** Private key that opens sealed owner requests. */
+  requestKey: string;
 };
 
 export type AppPins = {

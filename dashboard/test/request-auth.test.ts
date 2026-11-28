@@ -1,53 +1,73 @@
 import { expect, test } from "bun:test";
-import { checkRequest, type JwtUser, requestIdFor, type RequestRow } from "../lib/ops/request-auth";
+import { generateKeyPairSync } from "node:crypto";
+import { type Checks, checkRequest, type JwtUser, type RequestRow, type SealedRequest } from "../lib/ops/request-auth";
+import { seal } from "../lib/ops/sealed";
 
-// The worker's gate, with a fake Appwrite JWT check. A compromised public
-// dashboard has only the dashboard's key: it can write request rows, but it
-// cannot make a valid owner JWT.
+// The worker's gate, with a fake Appwrite JWT check and an in-memory "used
+// proofs" store. A compromised public dashboard has the dashboard's database
+// key and the worker's PUBLIC key: it can write and change request rows and
+// seal its own payloads, but it has no valid owner JWT, cannot read the JWT
+// inside the owner's sealed request, and cannot change what that request asks.
 
-const OWNERS = "owner@example.test";
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
 const NOW = 1_000_000_000;
 const OWNER: JwtUser = { $id: "owner-id", email: "owner@example.test", emailVerification: true };
-const validJwts = new Map<string, JwtUser>([["good-jwt", OWNER]]);
-const verify = async (jwt: string) => validJwts.get(jwt) ?? null;
+const jwts = new Map<string, JwtUser>([["owner-jwt", OWNER]]);
 
-const row = (over: Partial<RequestRow> = {}): RequestRow => ({
-  $id: requestIdFor("good-jwt"),
-  slug: "fixture",
-  action: "delete",
-  jwt: "good-jwt",
-  ownerUserId: "owner-id",
-  createdAtMs: String(NOW - 1000),
-  ...over,
+function checks(): Checks & { used: Set<string> } {
+  const used = new Set<string>();
+  return {
+    used,
+    privateKeyPem: privateKey,
+    verifyJwt: async (jwt) => jwts.get(jwt) ?? null,
+    useProof: async (id) => (used.has(id) ? false : (used.add(id), true)),
+    owners: "owner@example.test",
+    now: NOW,
+  };
+}
+
+const payload = (over: Partial<SealedRequest> = {}): SealedRequest => ({ jwt: "owner-jwt", slug: "fixture", action: "pause", confirm: null, ownerUserId: "owner-id", createdAtMs: NOW - 1000, ...over });
+const row = (p: SealedRequest, over: Partial<RequestRow> = {}): RequestRow => ({ $id: "r1", slug: p.slug, action: p.action, ownerUserId: p.ownerUserId, sealed: seal(publicKey, p), ...over });
+
+test("a sealed request with a fresh owner JWT is accepted once", async () => {
+  const c = checks();
+  const r = row(payload());
+  expect((await checkRequest(r, c)).ok).toBe(true);
+  // The same proof again, in another row: refused.
+  expect(await checkRequest({ ...r, $id: "r2" }, c)).toEqual({ ok: false, reason: "This owner proof was already used." });
 });
 
-test("a request with a fresh owner JWT is accepted", async () => {
-  expect(await checkRequest(row(), verify, OWNERS, NOW)).toEqual({ ok: true, userId: "owner-id" });
+test("changing what a request asks for is refused", async () => {
+  const c = checks();
+  const sealed = row(payload({ action: "pause" }));
+  expect((await checkRequest({ ...sealed, action: "delete" }, c)).ok).toBe(false);
+  expect((await checkRequest({ ...sealed, slug: "todo" }, c)).ok).toBe(false);
 });
 
 test("a dashboard-only attacker cannot get a request accepted", async () => {
-  // No JWT, only the owner's user id (which the dashboard key can read from its rows).
-  expect((await checkRequest(row({ jwt: null }), verify, OWNERS, NOW)).ok).toBe(false);
-  // A made-up JWT, with a matching row id.
-  expect((await checkRequest(row({ jwt: "forged", $id: requestIdFor("forged") }), verify, OWNERS, NOW)).ok).toBe(false);
-  // A real JWT replayed under another row id.
-  expect((await checkRequest(row({ $id: "some-other-row" }), verify, OWNERS, NOW)).ok).toBe(false);
+  const c = checks();
+  // No proof at all, only the owner's user id.
+  expect((await checkRequest({ $id: "x", slug: "fixture", action: "delete", ownerUserId: "owner-id", sealed: null }, c)).ok).toBe(false);
+  // Its own sealed payload (it has the public key) with a made-up JWT.
+  expect((await checkRequest(row(payload({ jwt: "forged", action: "delete" })), c)).ok).toBe(false);
+  // Garbage in the sealed field.
+  expect((await checkRequest({ $id: "x", slug: "fixture", action: "delete", ownerUserId: "owner-id", sealed: "a.b.c.d" }, c)).ok).toBe(false);
 });
 
 test("a JWT for a non-owner, an unverified owner, or another account is refused", async () => {
-  validJwts.set("stranger-jwt", { $id: "s", email: "stranger@example.test", emailVerification: true });
-  validJwts.set("unverified-jwt", { ...OWNER, emailVerification: false });
-  expect((await checkRequest(row({ jwt: "stranger-jwt", $id: requestIdFor("stranger-jwt"), ownerUserId: "s" }), verify, OWNERS, NOW)).ok).toBe(false);
-  expect((await checkRequest(row({ jwt: "unverified-jwt", $id: requestIdFor("unverified-jwt") }), verify, OWNERS, NOW)).ok).toBe(false);
-  expect((await checkRequest(row({ ownerUserId: "someone-else" }), verify, OWNERS, NOW)).ok).toBe(false);
+  jwts.set("stranger-jwt", { $id: "s", email: "stranger@example.test", emailVerification: true });
+  jwts.set("unverified-jwt", { ...OWNER, emailVerification: false });
+  expect((await checkRequest(row(payload({ jwt: "stranger-jwt", ownerUserId: "s" })), checks())).ok).toBe(false);
+  expect((await checkRequest(row(payload({ jwt: "unverified-jwt" })), checks())).ok).toBe(false);
+  expect((await checkRequest(row(payload({ ownerUserId: "someone-else" })), checks())).ok).toBe(false);
 });
 
 test("old requests, unknown actions and odd slugs are refused", async () => {
-  expect((await checkRequest(row({ createdAtMs: String(NOW - 10 * 60 * 1000) }), verify, OWNERS, NOW)).ok).toBe(false);
-  expect((await checkRequest(row({ action: "drop-everything" }), verify, OWNERS, NOW)).ok).toBe(false);
-  expect((await checkRequest(row({ slug: "../weblab" }), verify, OWNERS, NOW)).ok).toBe(false);
+  expect((await checkRequest(row(payload({ createdAtMs: NOW - 10 * 60 * 1000 })), checks())).ok).toBe(false);
+  expect((await checkRequest(row(payload({ action: "drop" as never })), checks())).ok).toBe(false);
+  expect((await checkRequest(row(payload({ slug: "../weblab" })), checks())).ok).toBe(false);
 });
 
 test("an empty owner list lets nobody act", async () => {
-  expect((await checkRequest(row(), verify, "", NOW)).ok).toBe(false);
+  expect((await checkRequest(row(payload()), { ...checks(), owners: "" })).ok).toBe(false);
 });

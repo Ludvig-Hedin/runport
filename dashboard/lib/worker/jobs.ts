@@ -90,23 +90,30 @@ export async function handleRequests(env: WorkerEnv): Promise<number> {
   const queued = await table.list([q.equal("state", ["queued"]), q.asc("createdAtMs"), q.limit(5)]);
   for (const r of queued) {
     const row = r as unknown as RequestRow;
-    const verdict = await checkRequest(row, jwtChecker(env), env.owners, Date.now());
-    // The proof is used once: it is wiped whatever the verdict.
-    await table.update(row.$id, { jwt: null, state: verdict.ok ? "running" : "refused", error: verdict.ok ? null : verdict.reason, updatedAtMs: String(Date.now()) });
+    const verdict = await checkRequest(row, {
+      privateKeyPem: env.requestKey,
+      verifyJwt: jwtChecker(env),
+      useProof: (id) => rows(env.ops, "used_proofs").create(id, { usedAtMs: String(Date.now()) }),
+      owners: env.owners,
+      now: Date.now(),
+    });
+    // The sealed proof is wiped whatever the verdict; it also works only once.
+    await table.update(row.$id, { sealed: null, state: verdict.ok ? "running" : "refused", error: verdict.ok ? null : verdict.reason, updatedAtMs: String(Date.now()) });
     if (!verdict.ok) continue;
+    const ask = verdict.request;
     const set = (data: Record<string, unknown>) => table.update(row.$id, { ...data, updatedAtMs: String(Date.now()) });
     try {
-      const app = await verifiedApp(env, row.slug);
-      if (row.action === "inventory") {
+      const app = await verifiedApp(env, ask.slug);
+      if (ask.action === "inventory") {
         await set({ state: "done", result: JSON.stringify(await inventory(env, app)) });
-      } else if (row.action === "pause") {
+      } else if (ask.action === "pause") {
         await pauseApp(env, app);
         await set({ state: "done" });
-      } else if (row.action === "resume") {
+      } else if (ask.action === "resume") {
         await resumeApp(env, app);
         await set({ state: "done" });
-      } else if (row.action === "delete") {
-        const name = String((r as Record<string, unknown>).confirm ?? "");
+      } else if (ask.action === "delete") {
+        const name = ask.confirm ?? "";
         if (name.trim().toLowerCase() !== app.pins.name.trim().toLowerCase()) throw new SafeError(`Type ${app.pins.name} to confirm.`);
         const record = await runDelete(app.pins.railwayProjectId, app.pins.slug, deleteDeps(env, app), (step) => {
           if (step !== "done") void set({ step });

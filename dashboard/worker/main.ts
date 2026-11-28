@@ -29,6 +29,7 @@ const env: WorkerEnv = {
   dash: appwriteApi(endpoint, need("DASHBOARD_PROJECT_ID"), need("DASHBOARD_WORKER_KEY")),
   ops: appwriteApi(endpoint, need("OPS_PROJECT_ID"), need("OPS_KEY")),
   appKeys,
+  requestKey: Buffer.from(need("WORKER_REQUEST_KEY"), "base64").toString("utf8"),
 };
 
 const POLL_MS = Number(process.env.POLL_MS ?? 2000);

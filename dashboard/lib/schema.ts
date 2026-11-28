@@ -21,15 +21,15 @@ const text = (key: string, size = 255, required = false): ColumnSpec => ({ type:
  */
 export const TABLES: TableSpec[] = [
   {
-    // Owner requests for the worker. Row id = hash of the owner JWT inside it.
+    // Owner requests for the worker. `sealed` holds the owner proof and the
+    // exact request, encrypted to the worker's public key.
     id: "requests",
     name: "Requests",
     columns: [
       text("slug", 64, true),
       text("action", 16, true),
-      text("jwt", 2048),
+      text("sealed", 4000),
       text("ownerUserId", 64, true),
-      text("confirm", 255),
       text("state", 16, true),
       text("step", 16),
       text("error", 512),
@@ -82,5 +82,7 @@ export const OPS_TABLES: TableSpec[] = [
     ],
   },
   { id: "delete_leases", name: "Delete leases", columns: [text("recordKey", 64, true), text("gen", 16, true)] },
+  // One row per owner proof the worker has used, so none works twice.
+  { id: "used_proofs", name: "Used proofs", columns: [text("usedAtMs", 16, true)] },
   { id: "app_state", name: "App state", columns: [text("slug", 64, true), text("pausedDeploymentId", 64), text("pausedAt", 32)] },
 ];

@@ -1,7 +1,9 @@
 import "server-only";
 import { cookies } from "next/headers";
 import { config, createAdminClient, sessionCookieName } from "@/lib/appwrite";
-import { type Action, requestIdFor } from "@/lib/ops/request-auth";
+import { randomUUID } from "node:crypto";
+import type { Action, SealedRequest } from "@/lib/ops/request-auth";
+import { seal } from "@/lib/ops/sealed";
 import { DATABASE_ID } from "@/lib/schema";
 
 // Owner requests for the private worker. The dashboard records each with a
@@ -21,16 +23,24 @@ async function ownerJwt(): Promise<string> {
   return ((await res.json()) as { jwt: string }).jwt;
 }
 
+/** The worker's public key. Only the worker holds the matching private key. */
+function workerPublicKey(): string {
+  const b64 = process.env.WORKER_PUBLIC_KEY;
+  if (!b64) throw new Error("WORKER_PUBLIC_KEY is not set.");
+  return Buffer.from(b64, "base64").toString("utf8");
+}
+
 export async function createRequest(slug: string, action: Action, ownerUserId: string, confirm?: string): Promise<string> {
-  const jwt = await ownerJwt();
-  const id = requestIdFor(jwt);
+  const payload: SealedRequest = { jwt: await ownerJwt(), slug, action, confirm: confirm ?? null, ownerUserId, createdAtMs: Date.now() };
+  const id = randomUUID().replace(/-/g, "");
   const { tables } = createAdminClient();
   const now = String(Date.now());
   await tables.createRow({
     databaseId: DATABASE_ID,
     tableId: "requests",
     rowId: id,
-    data: { slug, action, jwt, ownerUserId, confirm: confirm ?? null, state: "queued", createdAtMs: now, updatedAtMs: now },
+    // Only the sealed field counts; slug and action are shown in progress views.
+    data: { slug, action, sealed: seal(workerPublicKey(), payload), ownerUserId, state: "queued", createdAtMs: now, updatedAtMs: now },
   });
   return id;
 }

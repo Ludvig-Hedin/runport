@@ -16,6 +16,7 @@
 // through its API, never through arguments or logs; errors name the step and
 // a status code only. The Railway token is read from Keychain
 // `worker-railway-token` and set on the worker service only.
+import { createPublicKey, generateKeyPairSync } from "node:crypto";
 import { resolve } from "node:path";
 import { AppwriteAdmin } from "./appwrite-admin";
 import { config } from "./config";
@@ -146,6 +147,16 @@ try {
   const sync = await syncDashboard({ workspaceId: pins.workspaceId, mintKeysFor, existingKeys, extraRegistry: process.env.DASHBOARD_EXTRA_REGISTRY }, opsKey, pins.opsProjectId);
   console.log(`apps pinned: ${sync.synced.join(", ") || "none"}${sync.withoutKeys.length ? ` (no keys yet: ${sync.withoutKeys.join(", ")})` : ""}`);
 
+  // Sealed requests: the worker's private key (Keychain worker-request-key,
+  // worker service only) and its public key (web service).
+  let requestKey = await keychain("worker-request-key");
+  if (!requestKey) {
+    const pem = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } }).privateKey;
+    requestKey = Buffer.from(pem).toString("base64");
+    await writeSecret("worker-request-key", requestKey, "runport-prod");
+  }
+  const publicKey = Buffer.from(createPublicKey(Buffer.from(requestKey, "base64").toString("utf8")).export({ type: "spki", format: "pem" }) as string).toString("base64");
+
   // 4. Settings, through the API. Then remove anything the public service
   // must no longer hold.
   const owners = await readSecret("owner-email", "runport-prod");
@@ -169,6 +180,7 @@ try {
     ANALYTICS_URL: "https://analytics.runport.app",
     ANALYTICS_USERNAME: "runport-dashboard",
     ANALYTICS_PASSWORD: await readSecret("analytics-dashboard-password", "runport-prod"),
+    WORKER_PUBLIC_KEY: publicKey,
   });
   await dropVars(pins.serviceId, webNow, ["RAILWAY_API_TOKEN", "RAILWAY_WORKSPACE_ID", "RUNPORT_APP_KEYS", "APPWRITE_CONSOLE_EMAIL", "APPWRITE_CONSOLE_PASSWORD", "ANALYTICS_ADMIN_PASSWORD"]);
   await setVars(pins.workerServiceId, {
@@ -180,6 +192,7 @@ try {
     RAILWAY_WORKSPACE_ID: pins.workspaceId,
     DASHBOARD_OWNER_EMAILS: owners,
     RUNPORT_APP_KEYS: JSON.stringify(sync.keys),
+    WORKER_REQUEST_KEY: requestKey,
     NEXT_TELEMETRY_DISABLED: "1",
     ...(railwayToken ? { RAILWAY_API_TOKEN: railwayToken } : {}),
   });
