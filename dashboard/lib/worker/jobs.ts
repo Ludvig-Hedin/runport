@@ -112,7 +112,9 @@ export async function handleRequests(env: WorkerEnv): Promise<number> {
       // before the request was checked, so nothing ran. Close it so it never
       // sits in the queue ahead of others.
       const claim = await claims.get(row.$id);
-      if (!claim || Date.now() - Number(claim.claimedAtMs) > CLAIM_TTL_MS) await set({ sealed: null, state: "refused", error: NOT_RUN });
+      const stale = !claim || Date.now() - Number(claim.claimedAtMs) > CLAIM_TTL_MS;
+      // Only if it is still queued right now (its worker never moved it on).
+      if (stale && (await table.get(row.$id))?.state === "queued") await set({ sealed: null, state: "refused", error: NOT_RUN });
       continue;
     }
     const verdict = await checkRequest(row, {
@@ -122,6 +124,9 @@ export async function handleRequests(env: WorkerEnv): Promise<number> {
       owners: env.owners,
       now: Date.now(),
     });
+    // The check took longer than a claim lives: another pass may have closed
+    // this request meanwhile. Then it stays closed and nothing runs.
+    if ((await table.get(row.$id))?.state !== "queued") continue;
     // The sealed proof is wiped whatever the verdict; it also works only once.
     await set({ sealed: null, state: verdict.ok ? "running" : "refused", error: verdict.ok ? null : verdict.reason });
     if (!verdict.ok) continue;

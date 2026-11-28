@@ -120,19 +120,34 @@ export async function withAppLock<T>(env: WorkerEnv, slug: string, fn: () => Pro
   const until = () => String(Date.now() + LOCK_MS);
   const take = () => locks.create(slug, { slug, owner, until: until() });
   let takeover: string | null = null;
-  if (!(await take())) {
-    const held = await locks.get(slug);
-    if (held && Number(held.until) > Date.now()) throw new SafeError(BUSY);
-    if (held) {
-      takeover = `t-${String(held.owner || held.until).slice(0, 30)}`;
-      if (!(await locks.create(takeover, { slug, owner, until: until() }))) throw new SafeError(BUSY);
-      const again = await locks.get(slug);
-      if (again && again.owner === held.owner && again.until === held.until) await locks.remove(slug);
-    }
+  try {
     if (!(await take())) {
-      if (takeover) await locks.remove(takeover).catch(() => {});
-      throw new SafeError(BUSY);
+      const held = await locks.get(slug);
+      if (held && Number(held.until) > Date.now()) throw new SafeError(BUSY);
+      if (held) {
+        // One takeover row per expired holder: only its creator may clear the
+        // lock. A takeover row left by a worker that stopped expires too.
+        takeover = `t-${String(held.owner || held.until).slice(0, 30)}`;
+        if (!(await locks.create(takeover, { slug, owner, until: until() }))) {
+          const other = await locks.get(takeover);
+          if (other && Number(other.until) > Date.now()) {
+            takeover = null;
+            throw new SafeError(BUSY);
+          }
+          await locks.remove(takeover);
+          if (!(await locks.create(takeover, { slug, owner, until: until() }))) {
+            takeover = null;
+            throw new SafeError(BUSY);
+          }
+        }
+        const again = await locks.get(slug);
+        if (again && again.owner === held.owner && again.until === held.until) await locks.remove(slug);
+      }
+      if (!(await take())) throw new SafeError(BUSY);
     }
+  } catch (error) {
+    if (takeover) await locks.remove(takeover).catch(() => {});
+    throw error;
   }
   const renew = setInterval(() => {
     void locks.get(slug).then((cur) => (cur?.owner === owner ? locks.update(slug, { until: until() }) : undefined)).catch(() => {});

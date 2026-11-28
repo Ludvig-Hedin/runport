@@ -206,3 +206,13 @@ test("two workers taking over the same expired lock: only one gets it", async ()
   expect(results.filter((r) => r === "ran").length).toBeGreaterThanOrEqual(1);
   expect(w.ops.rows("app_locks").filter((r) => r.$id === "fixture")).toEqual([]);
 });
+
+test("a takeover row left by a stopped worker expires and does not block the app forever", async () => {
+  const w = world();
+  w.ops.table("app_locks").set("fixture", { $id: "fixture", slug: "fixture", owner: "dead", until: String(realNow() - 1000) });
+  w.ops.table("app_locks").set("t-dead", { $id: "t-dead", slug: "fixture", owner: "crashed", until: String(realNow() - 1000) });
+  let ran = false;
+  await withAppLock(w.env, "fixture", async () => void (ran = true));
+  expect(ran).toBe(true);
+  expect(w.ops.rows("app_locks")).toEqual([]);
+});
