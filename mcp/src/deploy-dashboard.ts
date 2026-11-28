@@ -23,6 +23,7 @@ import { join, resolve } from "node:path";
 import { AppwriteAdmin } from "./appwrite-admin";
 import { config } from "./config";
 import { readSecret, writeSecret } from "./keychain";
+import { setAuthMethods } from "./auth-methods";
 import { loginSmtp } from "./login-smtp";
 import { railwayApi } from "./railway-api";
 import { consoleSession, syncDashboard } from "./sync-dashboard";
@@ -88,10 +89,8 @@ try {
   const makeKey = (project: string, name: string, scopes: string[]) =>
     consoleCall<{ secret: string }>("POST", `/projects/${project}/keys`, { keyId: "unique()", name, scopes, expire: null }).then((k) => k.secret);
   const AUTH_METHODS = ["email-otp", "email-password", "magic-url", "anonymous", "invites", "phone"];
-  // All methods at once, so a new project's sign-in is open for one round trip at most.
-  const setAuth = async (project: string, enabled: Record<string, boolean>) => {
-    await Promise.all(Object.entries(enabled).map(([method, on]) => consoleCall("PATCH", `/projects/${project}/auth/${method}`, { enabled: on })));
-  };
+  // One method at a time, then read back and verified (auth-methods.ts).
+  const setAuth = (project: string, enabled: Record<string, boolean>) => setAuthMethods(consoleCall, project, enabled);
   type Key = { $id: string; name: string; secret: string };
   const keysOf = async (project: string) => (await consoleCall<{ keys: Key[] }>("GET", `/projects/${project}/keys`)).keys;
   const opens = async (project: string, key: string) =>

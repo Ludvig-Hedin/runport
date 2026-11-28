@@ -115,6 +115,17 @@ async function save(env: WorkerEnv, id: string, data: Record<string, unknown> & 
   }
 }
 
+/** How long the worker waits between tries of a final write: 1 s, doubling, at most 30 s. */
+export const backoff = (attempt: number) => Math.min(30_000, 1000 * 2 ** attempt);
+
+/**
+ * A request's final state is written until it holds: the owner's page waits
+ * for it, and nothing else may write the request afterwards.
+ */
+async function saveFinal(env: WorkerEnv, id: string, data: Record<string, unknown> & { state: string }): Promise<void> {
+  for (let attempt = 0; !(await save(env, id, data)); attempt++) await new Promise((r) => setTimeout(r, env.runtime.backoffMs?.(attempt) ?? backoff(attempt)));
+}
+
 const tooOld = (createdAtMs: number) => Date.now() - Number(createdAtMs) > ACT_DEADLINE_MS;
 
 /**
@@ -161,6 +172,17 @@ export async function handleRequests(env: WorkerEnv): Promise<number> {
   return took;
 }
 
+/** Writes one app's current status; if that fails, the regular refresh writes it within 30 s. */
+async function writeFreshStatus(env: WorkerEnv, slug: string): Promise<WorkerApp | null> {
+  try {
+    const fresh = (await resolveApps(env)).find((a) => a.pins.slug === slug) ?? null;
+    if (fresh) await writeAppStatus(env, fresh, undefined);
+    return fresh;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Carries out one request in its app's queue. The app's new status is
  * written first, then the result is published once; nothing is written to
@@ -181,40 +203,38 @@ async function carryOut(env: WorkerEnv, id: string, slug: string, action: string
     result = { state: "failed", error: safeMessage(error) };
   }
   // Status before result: the browser reloads the page as soon as it sees the result.
-  try {
-    const fresh = (await resolveApps(env)).find((a) => a.pins.slug === slug);
-    if (fresh) await writeAppStatus(env, fresh, undefined);
-  } catch {
-    // The regular refresh writes it within 30 s.
-  }
-  await save(env, id, result);
+  await writeFreshStatus(env, slug);
+  await saveFinal(env, id, result);
   console.log(`[worker] ${action} ${slug}: ${result.state}`);
 }
 
 /**
- * Finishes requests a worker that has ended left "running". No other worker
- * can exist (single.ts), so any "running" row last written before this
- * process started is abandoned. Each is settled in its app's queue, from
- * Railway's view of the app, without holding up the main loop; a resume
- * whose app is still deploying is "starting", never "done".
+ * Finishes requests left "running" with no job in this process. Only one
+ * worker process can exist (single.ts), so such a row was left by a worker
+ * that has ended, whatever its timestamp. Each is settled in its app's
+ * queue, from Railway's view of the app, without holding up the main loop:
+ * the app's status is written first, then the result (a resume whose app is
+ * still deploying is "starting", never "done").
  */
 export async function recoverStranded(env: WorkerEnv): Promise<number> {
   const running = await rows(env.dash, "requests").list([q.equal("state", ["running"]), q.limit(25)]);
   let found = 0;
   for (const row of running) {
-    if (env.runtime.taken.has(row.$id) || Number(row.updatedAtMs) >= env.runtime.startedAtMs) continue;
+    if (env.runtime.taken.has(row.$id)) continue;
     env.runtime.taken.add(row.$id);
     found++;
     const slug = String(row.slug);
     void forApp(env, slug, async () => {
-      const status = await verifiedApp(env, slug).then((a) => a.status, () => null);
+      const app = await verifiedApp(env, slug).catch(() => null);
+      const status = app?.status ?? null;
+      if (app) await writeFreshStatus(env, slug);
       const state =
         row.action === "pause" ? (status === "paused" ? "done" : "failed")
         : status === "live" || status === "sleeping" ? "done"
         : status === "deploying" ? "starting"
         : "failed";
       console.log(`[worker] recovered ${String(row.action)} ${slug}: ${state}`);
-      await save(env, row.$id, {
+      await saveFinal(env, row.$id, {
         state,
         error: state === "failed" ? `The worker stopped while doing this. The app is now ${status ?? "unknown"}; check it and try again.` : null,
       });

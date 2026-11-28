@@ -35,12 +35,14 @@ export type Runtime = {
   queues: Map<string, Promise<void>>;
   /** Per app: how many queued or running jobs. */
   busy: Map<string, number>;
-  /** Requests this process has taken. */
+  /** Requests with a job in this process (queued, running or settled by it). */
   taken: Set<string>;
-  /** When this process started: a "running" request older than this was left by a worker that ended. */
+  /** When this process started (for the log). */
   startedAtMs: number;
   /** Tests only: a shorter Resume wait. */
   resumeWaitMs?: number;
+  /** Tests only: shorter pauses between tries of a final write. */
+  backoffMs?: (attempt: number) => number;
 };
 
 export const newRuntime = (startedAtMs = Date.now()): Runtime => ({ queues: new Map(), busy: new Map(), taken: new Set(), startedAtMs });

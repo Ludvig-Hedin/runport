@@ -81,7 +81,7 @@ async function world(deps: Dep[] = [dep(PA, "a1", "SUCCESS"), dep(PB, "b1", "SUC
   const env: WorkerEnv = {
     endpoint: "https://appwrite.test/v1", workspaceId: "ws", owners: "owner@example.test",
     gql, source: testbedSource(gql, [PA, PB]), dash: dash.api, ops: ops.api, requestKey: privateKey,
-    runtime: { ...newRuntime(), resumeWaitMs: opts.resumeWaitMs },
+    runtime: { ...newRuntime(), resumeWaitMs: opts.resumeWaitMs, backoffMs: () => 5 },
   };
   // The JWT check asks Appwrite who the JWT belongs to.
   globalThis.fetch = (async () => Response.json({ $id: "owner-id", email: "owner@example.test", emailVerification: true })) as unknown as typeof fetch;
@@ -262,22 +262,57 @@ test("a request older than the deadline when the worker first takes it is refuse
 
 // --- 3. Recovery -------------------------------------------------------------
 
-test("recovery settles rows a worker that ended left running, from Railway's view, without holding up the loop", async () => {
+test("recovery settles every running row with no job in this process, whatever its timestamp, without holding up the loop", async () => {
   const w = await world([dep(PA, "a1", "SUCCESS", true), dep(PB, "b1", "DEPLOYING")]);
   w.ops.table("app_state").set("alpha", { $id: "alpha", slug: "alpha", pausedDeploymentId: "a1", pausedAt: "x" });
-  const before = String(w.env.runtime.startedAtMs - 1000);
+  const after = String(w.env.runtime.startedAtMs + 5000); // newer than this process: still abandoned
   const t = w.dash.table("requests");
-  t.set("p", { $id: "p", slug: "alpha", action: "pause", state: "running", updatedAtMs: before });
-  t.set("r", { $id: "r", slug: "alpha", action: "resume", state: "running", updatedAtMs: before });
-  t.set("d", { $id: "d", slug: "beta", action: "resume", state: "running", updatedAtMs: before });
-  t.set("mine", { $id: "mine", slug: "alpha", action: "pause", state: "running", updatedAtMs: String(w.env.runtime.startedAtMs + 10) });
+  t.set("p", { $id: "p", slug: "alpha", action: "pause", state: "running", updatedAtMs: after });
+  t.set("r", { $id: "r", slug: "alpha", action: "resume", state: "running", updatedAtMs: "1" });
+  t.set("d", { $id: "d", slug: "beta", action: "resume", state: "running", updatedAtMs: after });
+  t.set("mine", { $id: "mine", slug: "alpha", action: "pause", state: "running", updatedAtMs: after });
+  w.env.runtime.taken.add("mine"); // this process has a job for it
   // Returns at once: the work sits in each app's queue.
   expect(await recoverStranded(w.env)).toBe(3);
   await settle(w.env);
   expect(state(w, "p").state).toBe("done"); // the app is paused
   expect(state(w, "r").state).toBe("failed"); // it is not running
   expect(state(w, "d").state).toBe("starting"); // deploying is not a finished resume
-  expect(state(w, "mine").state).toBe("running"); // written by this process
+  expect(state(w, "mine").state).toBe("running");
   // Each is settled once.
   expect(await recoverStranded(w.env)).toBe(0);
+});
+
+test("recovery writes the app's status before it publishes the result", async () => {
+  const w = await world([dep(PA, "a1", "SUCCESS"), dep(PB, "b1", "DEPLOYING")]);
+  const order: string[] = [];
+  const realSend = w.dash.api.send;
+  w.dash.api.send = async (method, path, body) => {
+    const data = (body as { data?: Record<string, unknown> })?.data ?? {};
+    if (path.includes("/app_status/") && data.status) order.push(`status:${data.status}`);
+    if (path.includes("/requests/") && data.state) order.push(`request:${data.state}`);
+    return realSend(method, path, body);
+  };
+  w.dash.table("requests").set("d", { $id: "d", slug: "beta", action: "resume", state: "running", updatedAtMs: "1" });
+  await recoverStranded(w.env);
+  await settle(w.env);
+  expect(order.filter((x, i) => x !== order[i - 1])).toEqual(["status:deploying", "request:starting"]);
+});
+
+test("a final result is written again until it holds", async () => {
+  const w = await world();
+  let failures = 0;
+  const realSend = w.dash.api.send;
+  w.dash.api.send = async (method, path, body) => {
+    if ((body as { data?: { state?: string } })?.data?.state === "done" && failures < 3) {
+      failures++;
+      throw new Error("Appwrite is busy");
+    }
+    return realSend(method, path, body);
+  };
+  request(w, "p", "alpha", "pause");
+  await handleRequests(w.env);
+  await settle(w.env);
+  expect(failures).toBe(3);
+  expect(state(w, "p").state).toBe("done");
 });

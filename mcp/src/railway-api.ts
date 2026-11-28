@@ -21,39 +21,22 @@ export async function railwayApi<T>(query: string, variables: object): Promise<T
 }
 
 /**
- * Railway now and then refuses a new project for a moment: try again a few
- * times. Before each retry, look the project up by its unique name, in case
- * the refused attempt made it after all; then that one is used (and the
- * caller records it), never a second one. Railway's API has no project name
- * filter, so the lookup lists names in Runport's own workspace (names only).
+ * Creates one Railway project, once. If Railway refuses or the answer is
+ * unclear, it stops and names the project, so a person can check whether it
+ * was made after all; it never tries again and never lists the workspace.
  */
 export async function createRailwayProject(name: string, workspaceId: string): Promise<{ id: string; environmentId: string }> {
-  type Created = { id: string; name?: string; environments: { edges: { node: { id: string; name: string } }[] } };
-  const production = (p: Created) => ({ id: p.id, environmentId: p.environments.edges.find((e) => e.node.name === "production")!.node.id });
-  const byName = async () => {
-    const list = await railwayApi<{ workspace: { projects: { edges: { node: Created }[] } } }>(
-      "query($w: String!) { workspace(workspaceId: $w) { projects { edges { node { id name environments { edges { node { id name } } } } } } } }",
-      { w: workspaceId },
-    );
-    const found = list.workspace.projects.edges.filter((e) => e.node.name === name);
-    if (found.length > 1) throw new Error(`More than one Railway project is named ${name}. Nothing else was made.`);
-    return found[0]?.node ?? null;
-  };
-  for (let attempt = 1; ; attempt++) {
-    if (attempt > 1) {
-      // A failed or ambiguous lookup stops here (it throws): never create twice.
-      const made = await byName();
-      if (made) return production(made);
-    }
-    try {
-      const r = await railwayApi<{ projectCreate: Created }>(
-        "mutation($i: ProjectCreateInput!) { projectCreate(input: $i) { id environments { edges { node { id name } } } } }",
-        { i: { name, workspaceId } },
-      );
-      return production(r.projectCreate);
-    } catch (error) {
-      if (attempt >= 6) throw error;
-      await Bun.sleep(15_000);
-    }
+  type Created = { id: string; environments: { edges: { node: { id: string; name: string } }[] } };
+  let created: Created;
+  try {
+    created = (await railwayApi<{ projectCreate: Created }>(
+      "mutation($i: ProjectCreateInput!) { projectCreate(input: $i) { id environments { edges { node { id name } } } } }",
+      { i: { name, workspaceId } },
+    )).projectCreate;
+  } catch {
+    throw new Error(`Railway did not confirm creating project "${name}". It may or may not exist: check the Runport workspace for that name before running again.`);
   }
+  const env = created.environments.edges.find((e) => e.node.name === "production");
+  if (!created.id || !env) throw new Error(`Railway's answer for project "${name}" is incomplete. Check the Runport workspace for that name before running again.`);
+  return { id: created.id, environmentId: env.node.id };
 }

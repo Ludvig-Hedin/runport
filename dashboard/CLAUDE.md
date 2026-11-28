@@ -44,7 +44,10 @@ Only verified emails in `DASHBOARD_OWNER_EMAILS` (`lib/owner-rules.ts`). Sign
 in by email code through Appwrite's public endpoints; the allowlist is checked
 before a code is sent. Deploy turns every sign-in method off on a new project
 (and whenever the owner is missing), makes the owner's account, caps the
-project at one account, and only then turns email codes on. A code request
+project at one account, and only then turns email codes on. Methods are set
+one at a time and read back (`mcp/src/auth-methods.ts`): Appwrite 2.6.1
+rewrites the whole set on each change, so changes sent together undo each
+other. A code request
 for any other address is refused and creates nothing; a direct code request
 for the owner's own address only ever reaches the owner.
 
@@ -65,10 +68,12 @@ its own app. It writes the app's new status first, then the result, and
 nothing after that. The browser follows a request until it is done,
 "starting" (resumed but not up yet; the page says so and keeps refreshing),
 failed or refused, keeps waiting through failed status checks, and only says
-"Nothing was changed" for a request still queued after 4 minutes. At start,
-and every 30 s, a request still "running" from before this process started
-was left by a worker that ended; it is settled in its app's queue from
-Railway's view of the app (a Resume still deploying becomes "starting").
+"Nothing was changed" for a request still queued after 4 minutes. A final
+result is written again (with backoff) until it holds. At start, and every
+30 s, a request still "running" with no job in this process was left by a
+worker that ended (only one can exist); it is settled in its app's queue
+from Railway's view of the app, status first, then the result (a Resume
+still deploying becomes "starting").
 
 ## Which apps the worker may touch
 
