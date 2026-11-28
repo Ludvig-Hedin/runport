@@ -67,7 +67,7 @@ process.on("SIGTERM", () => {
 });
 
 let lastRefresh = 0;
-console.log(`[worker] started${testbed ? " (testbed)" : ""} at ${new Date(startedAtMs).toISOString()}`);
+console.log(`[worker] started${testbed ? " (testbed)" : ""} at ${new Date(startedAtMs).toISOString()}; lock taken, previous holder (ended): ${lock!.previous || "none"}`);
 for (;;) {
   await handleRequests(env).catch(log("requests"));
   if (Date.now() - lastRefresh >= REFRESH_MS) {

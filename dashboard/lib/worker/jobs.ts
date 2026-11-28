@@ -167,6 +167,7 @@ export async function handleRequests(env: WorkerEnv): Promise<number> {
  * the request after that, so a later failure can never overwrite it.
  */
 async function carryOut(env: WorkerEnv, id: string, slug: string, action: string): Promise<void> {
+  console.log(`[worker] ${action} ${slug}: start`);
   let result: Result;
   try {
     const app = await verifiedApp(env, slug);
@@ -187,6 +188,7 @@ async function carryOut(env: WorkerEnv, id: string, slug: string, action: string
     // The regular refresh writes it within 30 s.
   }
   await save(env, id, result);
+  console.log(`[worker] ${action} ${slug}: ${result.state}`);
 }
 
 /**
@@ -211,6 +213,7 @@ export async function recoverStranded(env: WorkerEnv): Promise<number> {
         : status === "live" || status === "sleeping" ? "done"
         : status === "deploying" ? "starting"
         : "failed";
+      console.log(`[worker] recovered ${String(row.action)} ${slug}: ${state}`);
       await save(env, row.$id, {
         state,
         error: state === "failed" ? `The worker stopped while doing this. The app is now ${status ?? "unknown"}; check it and try again.` : null,

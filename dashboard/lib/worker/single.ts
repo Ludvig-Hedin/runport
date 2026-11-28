@@ -1,5 +1,5 @@
 import { dlopen, FFIType } from "bun:ffi";
-import { closeSync, openSync } from "node:fs";
+import { closeSync, ftruncateSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 // Only one worker process, by construction.
@@ -20,7 +20,7 @@ function libc() {
   return dlopen(path, { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
 }
 
-export type ProcessLock = { path: string; release(): void };
+export type ProcessLock = { path: string; previous: string; release(): void };
 
 /** Takes the exclusive lock on `<dir>/worker.lock`, or returns null if another process holds it. */
 export function takeProcessLock(dir: string): ProcessLock | null {
@@ -32,9 +32,15 @@ export function takeProcessLock(dir: string): ProcessLock | null {
     lib.close();
     return null;
   }
+  // Holding the lock proves the previous holder has ended. Its note is kept
+  // for the log, then replaced by this process's own.
+  const previous = readFileSync(path, "utf8").trim();
+  ftruncateSync(fd, 0);
+  writeSync(fd, `${process.env.RAILWAY_DEPLOYMENT_ID ?? "local"} ${new Date().toISOString()}\n`);
   // The fd stays open for the life of the process; that is the lock.
   return {
     path,
+    previous,
     release() {
       lib.symbols.flock(fd, 8 /* LOCK_UN */);
       closeSync(fd);
