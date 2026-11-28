@@ -264,7 +264,7 @@
   gap: 8px;
 }
 /* Room for "Pausing…" and "Resuming…", so nothing next to it moves. */
-.db-app-actions .db-btn-secondary { min-width: 148px; }
+.db-btn-act { min-width: 140px; }
 .db-app-open-note {
   margin-left: -2px;
   color: var(--ink3);
@@ -286,6 +286,7 @@
     display: flex;
     min-width: 0;
     flex-direction: column;
+    align-items: stretch;
     gap: 8px;
   }
   .db-app-status {
@@ -299,9 +300,11 @@
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
   .db-app-actions {
-    flex-wrap: nowrap;
     justify-content: flex-end;
+    row-gap: 6px;
   }
+  /* The note under the buttons, so the buttons keep the row compact. */
+  .db-app-soon { flex-basis: 100%; text-align: right; }
   .db-row-error {
     grid-column: 1 / -1;
   }

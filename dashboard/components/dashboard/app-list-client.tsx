@@ -172,14 +172,14 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
                   </span>
                 ) : null}
                 {row.problem ? null : row.status === "paused" ? (
-                  <button type="button" className="db-btn db-btn-sm db-btn-secondary" disabled={!!busy} aria-busy={mine || undefined} onClick={() => act(row, "resume")}>
+                  <button type="button" className="db-btn db-btn-sm db-btn-secondary db-btn-act" disabled={!!busy} aria-busy={mine || undefined} onClick={() => act(row, "resume")}>
                     {mine ? <span className="db-spinner" aria-hidden="true" /> : null}
                     {mine ? "Resuming…" : "Resume"}
                   </button>
                 ) : (
                   <button
                     type="button"
-                    className="db-btn db-btn-sm db-btn-secondary"
+                    className="db-btn db-btn-sm db-btn-secondary db-btn-act"
                     disabled={!!busy || row.status === "deploying"}
                     aria-busy={mine || undefined}
                     aria-describedby={row.status === "deploying" ? hintId : undefined}
