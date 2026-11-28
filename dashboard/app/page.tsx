@@ -27,7 +27,7 @@ export default async function Overview() {
       <main className="db-main">
         <h1 className="db-h1">Your apps</h1>
         <div className="db-facts">
-          <Suspense fallback={<FactSkeleton label="Cost this month" />}>
+          <Suspense fallback={<FactSkeleton label="Cost this period" />}>
             <CostFact />
           </Suspense>
           <Suspense fallback={<FactSkeleton label="Last backup" />}>

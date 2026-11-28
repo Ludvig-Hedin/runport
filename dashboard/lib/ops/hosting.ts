@@ -13,13 +13,21 @@ export const isServing = (d: Deployment) => d.status === "SLEEPING" || (d.status
 /** On its way to serving. */
 export const isStarting = (d: Deployment) => ["BUILDING", "DEPLOYING", "INITIALIZING", "QUEUED", "WAITING", "NEEDS_APPROVAL"].includes(d.status);
 
+/**
+ * Every Railway operation this file sends, by name. The testbed guard
+ * (lib/worker/source.ts) allows exactly these documents and nothing else.
+ */
+export const OPS = {
+  deployments: `query($p: String!, $e: String!, $s: String!) { deployments(first: 20, input: { projectId: $p, environmentId: $e, serviceId: $s }) { edges { node { id status createdAt deploymentStopped } } } }`,
+  deploymentById: `query($id: String!) { deployment(id: $id) { id status createdAt deploymentStopped projectId environmentId serviceId } }`,
+  cancel: `mutation($id: String!) { deploymentCancel(id: $id) }`,
+  stop: `mutation($id: String!) { deploymentStop(id: $id) }`,
+  remove: `mutation($id: String!) { deploymentRemove(id: $id) }`,
+  redeploy: `mutation($id: String!) { deploymentRedeploy(id: $id, usePreviousImageTag: true) { id } }`,
+} as const;
+
 export async function deployments(gql: Gql, pins: Pins): Promise<Deployment[]> {
-  const data = await gql<{ deployments: { edges: { node: Deployment }[] } }>(
-    `query($p: String!, $e: String!, $s: String!) {
-      deployments(first: 20, input: { projectId: $p, environmentId: $e, serviceId: $s }) { edges { node { id status createdAt deploymentStopped } } }
-    }`,
-    { p: pins.projectId, e: pins.environmentId, s: pins.serviceId },
-  );
+  const data = await gql<{ deployments: { edges: { node: Deployment }[] } }>(OPS.deployments, { p: pins.projectId, e: pins.environmentId, s: pins.serviceId });
   return data.deployments.edges.map((e) => e.node);
 }
 
@@ -76,10 +84,10 @@ export async function stopHosting(gql: Gql, pins: Pins, opts: StopOptions = {}):
       await opts.beforeStop?.(newest);
       paused = newest;
     }
-    for (const d of starting) await gql(`mutation($id: String!) { deploymentCancel(id: $id) }`, { id: d.id }).catch(() => {});
+    for (const d of starting) await gql(OPS.cancel, { id: d.id }).catch(() => {});
     for (const d of serving) {
-      if (d.status === "SLEEPING") await gql(`mutation($id: String!) { deploymentRemove(id: $id) }`, { id: d.id });
-      else await gql(`mutation($id: String!) { deploymentStop(id: $id) }`, { id: d.id });
+      if (d.status === "SLEEPING") await gql(OPS.remove, { id: d.id });
+      else await gql(OPS.stop, { id: d.id });
     }
     await wait(opts.delayMs ?? 2000);
   }
@@ -103,7 +111,7 @@ export async function resumeHosting(gql: Gql, pins: Pins, pausedId: string | nul
     target = list.find((d) => d.id === pausedId);
     if (!target) {
       const found = await gql<{ deployment: Owned | null }>(
-        `query($id: String!) { deployment(id: $id) { id status createdAt deploymentStopped projectId environmentId serviceId } }`,
+        OPS.deploymentById,
         { id: pausedId },
       ).catch(() => ({ deployment: null }));
       const d = found.deployment;
@@ -118,7 +126,7 @@ export async function resumeHosting(gql: Gql, pins: Pins, pausedId: string | nul
   }
   if (!target) throw new SafeError("There is no earlier version to start again.");
   const out = await gql<{ deploymentRedeploy: { id: string } }>(
-    `mutation($id: String!) { deploymentRedeploy(id: $id, usePreviousImageTag: true) { id } }`,
+    OPS.redeploy,
     { id: target.id },
   ).catch(() => {
     throw new SafeError("Railway could not start the paused version again. Its image may have expired; deploy the app again.");

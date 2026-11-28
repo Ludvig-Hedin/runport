@@ -1,56 +1,64 @@
 import { afterEach, expect, test } from "bun:test";
-import { createHash, generateKeyPairSync } from "node:crypto";
-import type { Deployment, Gql } from "../lib/ops/hosting";
+import { generateKeyPairSync } from "node:crypto";
+import { type Deployment, type Gql, OPS } from "../lib/ops/hosting";
 import { seal } from "../lib/ops/sealed";
-import { ACT_DEADLINE_MS, CLAIM_TTL_MS, handleRequests, recoverStranded, refreshStatus, STRANDED_MS } from "../lib/worker/jobs";
-import { LOCK_MS, withAppLock, type WorkerEnv } from "../lib/worker/ops";
+import { claimGeneration, fencedGql, Replaced } from "../lib/worker/fence";
+import { ACT_DEADLINE_MS, handleRequests, recoverStranded, refreshStatus, STRANDED_MS } from "../lib/worker/jobs";
+import { forApp, newRuntime, settle, type WorkerEnv } from "../lib/worker/ops";
+import { PROJECT_BY_ID } from "../lib/worker/railway";
 import { OutOfScope, scopedGql, testbedSource } from "../lib/worker/source";
 import { fakeAppwrite } from "./fake-appwrite";
 
 // The worker against fakes: an in-memory Appwrite (dashboard and ops
-// projects) and a fake Railway that knows one fixture project. Every Railway
-// call is recorded, so the tests can prove what a testbed worker never reads.
+// projects) and a fake Railway that knows two fixture projects and one
+// "production" project the testbed must never reach. Every call that reaches
+// the fake Railway is recorded, so the tests can prove what a testbed never
+// sends.
 
-const FIXTURE = "fixture-project";
-const OTHER = "real-production-project";
+const PA = "fixture-a";
+const PB = "fixture-b";
+const PROD = "real-production-project";
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
 
-function fakeRailway(deps: Deployment[]) {
-  const list = deps.map((d) => ({ ...d }));
-  const calls: { field: string; vars: Record<string, unknown> }[] = [];
-  let clockJump = 0;
+type Dep = Deployment & { projectId: string };
+const dep = (projectId: string, id: string, status: string, stopped = false): Dep => ({ projectId, id, status, createdAt: "2026-11-27T10:00:00Z", deploymentStopped: stopped });
+
+function fakeRailway(initial: Dep[], opts: { redeployStatus?: string } = {}) {
+  const list = initial.map((d) => ({ ...d }));
+  const calls: { query: string; vars: Record<string, unknown> }[] = [];
+  let n = 0;
   const gql: Gql = async <T,>(query: string, vars: Record<string, unknown> = {}): Promise<T> => {
+    calls.push({ query, vars });
     const field = /\{\s*(\w+)/.exec(query)?.[1] ?? "";
-    calls.push({ field, vars });
     const d = list.find((x) => x.id === vars.id);
     switch (field) {
-      case "project":
-        if (vars.id !== FIXTURE) return { project: null } as T;
+      case "project": {
+        const id = vars.id as string;
+        const slug = id === PA ? "alpha" : id === PB ? "beta" : "prod";
         return { project: {
-          id: FIXTURE, name: "fixture-app",
+          id, name: `${slug}-app`,
           environments: { edges: [{ node: { id: "env", name: "production" } }] },
           volumes: { edges: [] },
-          services: { edges: [{ node: { id: "svc", name: "web", serviceInstances: { edges: [{ node: { environmentId: "env", domains: { customDomains: [], serviceDomains: [{ domain: "fixture.up.railway.app" }] } } }] } } }] },
+          services: { edges: [{ node: { id: `svc-${id}`, name: "web", serviceInstances: { edges: [{ node: { environmentId: "env", domains: { customDomains: [], serviceDomains: [{ domain: `${slug}.up.railway.app` }] } } }] } } }] },
         } } as T;
+      }
       case "deployments":
-        if (clockJump) Date.now = ((n) => () => n)(realNow() + clockJump);
-        return { deployments: { edges: list.map((node) => ({ node: { ...node } })) } } as T;
+        return { deployments: { edges: list.filter((x) => x.projectId === vars.p).map(({ projectId: _p, ...node }) => ({ node })) } } as T;
       case "deployment":
-        return { deployment: d ? { ...d, projectId: FIXTURE, environmentId: "env", serviceId: "svc" } : { projectId: OTHER } } as T;
+        return { deployment: d ? { ...d, environmentId: "env", serviceId: `svc-${d.projectId}` } : null } as T;
       case "deploymentStop": d!.deploymentStopped = true; return { deploymentStop: true } as T;
       case "deploymentRemove": d!.status = "REMOVED"; return { deploymentRemove: true } as T;
       case "deploymentCancel": d!.status = "REMOVED"; return { deploymentCancel: true } as T;
       case "deploymentRedeploy": {
-        const fresh = { id: `new-${list.length}`, status: "SUCCESS", createdAt: "2026-11-28T12:00:00Z", deploymentStopped: false };
+        const fresh = { ...d!, id: `new-${++n}`, status: opts.redeployStatus ?? "SUCCESS", deploymentStopped: false };
         list.unshift(fresh);
         return { deploymentRedeploy: { id: fresh.id } } as T;
       }
       default:
-        // A testbed must never get here: workspace lists, usage, billing, logs.
-        return {} as T;
+        throw new Error(`the fake Railway got an unexpected call: ${field}`);
     }
   };
-  return { gql, list, calls, jumpClock: (ms: number) => void (clockJump = ms) };
+  return { gql, list, calls };
 }
 
 const realNow = Date.now.bind(Date);
@@ -60,162 +68,182 @@ afterEach(() => {
   globalThis.fetch = realFetch;
 });
 
-const dep = (id: string, status: string, stopped = false): Deployment => ({ id, status, createdAt: "2026-11-27T10:00:00Z", deploymentStopped: stopped });
-
-function world(deps: Deployment[] = [dep("d1", "SUCCESS")]) {
+async function world(deps: Dep[] = [dep(PA, "a1", "SUCCESS"), dep(PB, "b1", "SUCCESS")], opts: { redeployStatus?: string; resumeWaitMs?: number } = {}) {
   const dash = fakeAppwrite("dash");
   const ops = fakeAppwrite("ops");
-  const railway = fakeRailway(deps);
-  const gql = scopedGql(railway.gql, [FIXTURE]);
-  ops.table("apps").set("fixture", {
-    $id: "fixture", slug: "fixture", name: "Fixture", repoUrl: null, workspaceId: "ws",
-    railwayProjectId: FIXTURE, environmentId: "env", serviceId: "svc", appwriteProjectId: "fixture-aw", analyticsSiteId: null,
-  });
+  const railway = fakeRailway(deps, opts);
+  for (const [slug, id] of [["alpha", PA], ["beta", PB]] as const) {
+    ops.table("apps").set(slug, {
+      $id: slug, slug, name: slug === "alpha" ? "Alpha" : "Beta", repoUrl: null, workspaceId: "ws",
+      railwayProjectId: id, environmentId: "env", serviceId: `svc-${id}`, appwriteProjectId: `${slug}-aw`, analyticsSiteId: null,
+    });
+  }
+  const fence = await claimGeneration(ops.api);
+  const gql = fencedGql(scopedGql(railway.gql, [PA, PB]), fence);
   const env: WorkerEnv = {
     endpoint: "https://appwrite.test/v1", workspaceId: "ws", owners: "owner@example.test",
-    gql, source: testbedSource(gql, [FIXTURE]), dash: dash.api, ops: ops.api, requestKey: privateKey,
+    gql, source: testbedSource(gql, [PA, PB]), dash: dash.api, ops: ops.api, requestKey: privateKey,
+    fence, runtime: { ...newRuntime(), resumeWaitMs: opts.resumeWaitMs },
   };
   // The JWT check asks Appwrite who the JWT belongs to.
   globalThis.fetch = (async () => Response.json({ $id: "owner-id", email: "owner@example.test", emailVerification: true })) as unknown as typeof fetch;
   return { env, dash, ops, railway };
 }
 
-function request(w: ReturnType<typeof world>, id: string, action: "pause" | "resume", createdAtMs: number) {
-  const sealed = seal(publicKey, { jwt: `jwt-${id}`, slug: "fixture", action, confirm: null, ownerUserId: "owner-id", createdAtMs });
-  w.dash.table("requests").set(id, { $id: id, slug: "fixture", action, ownerUserId: "owner-id", sealed, state: "queued", createdAtMs: String(createdAtMs), updatedAtMs: String(createdAtMs) });
+function request(w: Awaited<ReturnType<typeof world>>, id: string, slug: string, action: "pause" | "resume", createdAtMs = realNow() - 1000) {
+  const sealed = seal(publicKey, { jwt: `jwt-${id}`, slug, action, confirm: null, ownerUserId: "owner-id", createdAtMs });
+  w.dash.table("requests").set(id, { $id: id, slug, action, ownerUserId: "owner-id", sealed, state: "queued", createdAtMs: String(createdAtMs), updatedAtMs: String(createdAtMs) });
 }
+const state = (w: Awaited<ReturnType<typeof world>>, id: string) => w.dash.table("requests").get(id)!;
 
-// --- 1. A testbed worker only reaches its own fixture project -----------------
+// --- 1. A testbed worker only reaches its own fixture projects -----------------
 
-test("the testbed's Railway access refuses the workspace, the bill, logs and every other project", async () => {
-  const { gql } = fakeRailway([]);
-  const scoped = scopedGql(gql, [FIXTURE]);
-  await expect(scoped(`query($w: String!) { workspace(workspaceId: $w) { projects { edges { node { id } } } } }`, { w: "ws" })).rejects.toBeInstanceOf(OutOfScope);
-  await expect(scoped(`query($w: String!) { usage(workspaceId: $w) { value } }`, { w: "ws" })).rejects.toBeInstanceOf(OutOfScope);
-  await expect(scoped(`query($d: String!) { deploymentLogs(deploymentId: $d) { message } }`, { d: "x" })).rejects.toBeInstanceOf(OutOfScope);
-  await expect(scoped(`query($id: String!) { project(id: $id) { id } }`, { id: OTHER })).rejects.toBeInstanceOf(OutOfScope);
-  await expect(scoped(`query($p: String!, $e: String!, $s: String!) { deployments(input: {}) { edges { node { id } } } }`, { p: OTHER, e: "e", s: "s" })).rejects.toBeInstanceOf(OutOfScope);
-  // A deployment of another project cannot be stopped, even by id.
-  await expect(scoped(`mutation($id: String!) { deploymentStop(id: $id) }`, { id: "not-ours" })).rejects.toBeInstanceOf(OutOfScope);
-  expect(await scoped(`query($id: String!) { project(id: $id) { id } }`, { id: FIXTURE })).toBeTruthy();
+test("the testbed guard allows only the known operations, with exactly their variables, on allowed projects", async () => {
+  const { gql } = fakeRailway([dep(PA, "a1", "SUCCESS"), dep(PROD, "p1", "SUCCESS")]);
+  const scoped = scopedGql(gql, [PA]);
+  const refused = [
+    [`query($w: String!) { workspace(workspaceId: $w) { projects { edges { node { id } } } } }`, { w: "ws" }],
+    [`query($w: String!) { usage(workspaceId: $w) { value } }`, { w: "ws" }],
+    [`query($d: String!) { deploymentLogs(deploymentId: $d) { message } }`, { d: "a1" }],
+    // A known field with a different selection is a different operation.
+    [`query($id: String!) { project(id: $id) { id name } }`, { id: PA }],
+    // Two operations in one document.
+    [`${PROJECT_BY_ID} query { me { id } }`, { id: PA }],
+    [PROJECT_BY_ID, { id: PROD }],
+    [PROJECT_BY_ID, { id: PA, extra: "x" }],
+    [OPS.deployments, { p: PROD, e: "env", s: "svc" }],
+    [OPS.stop, { id: "p1" }],
+    [OPS.redeploy, { id: "does-not-exist" }],
+  ] as const;
+  for (const [query, vars] of refused) await expect(scoped(query, vars as Record<string, unknown>)).rejects.toBeInstanceOf(OutOfScope);
+  expect(await scoped(PROJECT_BY_ID, { id: PA })).toBeTruthy();
+  expect(await scoped(OPS.stop, { id: "a1" })).toBeTruthy();
 });
 
-test("a whole testbed status refresh and pause/resume only ever name the fixture project", async () => {
-  const w = world();
+test("testbed mode with no project list refuses to start instead of reading production", () => {
+  expect(() => scopedGql(async () => ({}) as never, [])).toThrow(OutOfScope);
+  expect(() => scopedGql(async () => ({}) as never, [" ", ""])).toThrow(OutOfScope);
+});
+
+test("a whole testbed refresh, Pause and Resume only ever reach the fixture projects", async () => {
+  const w = await world();
   await refreshStatus(w.env);
   const platform = w.dash.table("platform").get("runport")!;
   expect(platform.railwayError).toBeNull();
   expect(platform.backupAt).toBe("2026-11-28T02:03:00.000Z"); // recorded, not read from the real backup job
-  expect(w.dash.table("app_status").get("fixture")!.status).toBe("live");
-  // Every call the fake Railway saw: only these fields, only the fixture's ids.
-  const fields = new Set(w.railway.calls.map((c) => c.field));
-  for (const f of fields) expect(["project", "deployments", "deployment"]).toContain(f);
+  expect(w.dash.table("app_status").get("alpha")!.status).toBe("live");
+
+  request(w, "p", "alpha", "pause");
+  await handleRequests(w.env);
+  await settle(w.env);
+  expect(state(w, "p").state).toBe("done");
+  expect(w.dash.table("app_status").get("alpha")!.status).toBe("paused");
+
+  request(w, "r", "alpha", "resume");
+  await handleRequests(w.env);
+  await settle(w.env);
+  expect(state(w, "r").state).toBe("done");
+  expect(w.dash.table("app_status").get("alpha")!.status).toBe("live");
+  expect(w.ops.rows("app_state")).toEqual([]);
+
+  // Every call the fake Railway saw names only the fixtures.
+  const allowedIds = new Set([PA, PB]);
+  const deploymentsOf = new Set(w.railway.list.filter((d) => allowedIds.has(d.projectId)).map((d) => d.id));
   for (const c of w.railway.calls) {
-    if (c.field === "project") expect(c.vars.id).toBe(FIXTURE);
-    if (c.field === "deployments") expect(c.vars.p).toBe(FIXTURE);
+    if ("p" in c.vars) expect(allowedIds.has(c.vars.p as string)).toBe(true);
+    if (c.query.includes("project(id")) expect(allowedIds.has(c.vars.id as string)).toBe(true);
+    if (c.query.includes("deployment(id") || c.query.startsWith("mutation")) expect(deploymentsOf.has(c.vars.id as string)).toBe(true);
   }
+  expect(w.railway.calls.some((c) => c.query.includes("deploymentStop"))).toBe(true);
+  expect(w.railway.calls.some((c) => c.query.includes("deploymentRedeploy"))).toBe(true);
 });
 
-// --- 2. The deadline is checked right before acting ----------------------------
+// --- 2. One writer: a replaced worker stops before it changes anything ----------
 
-test("a request that crosses the deadline while being checked is not carried out", async () => {
-  const w = world();
-  // Fresh enough at first sight (under two minutes) ...
-  request(w, "r1", "pause", realNow() - 115_000);
-  // ... but the app lookup before acting takes long enough to pass the deadline.
-  w.railway.jumpClock(ACT_DEADLINE_MS - 115_000 + 10_000);
+test("a worker replaced by a newer generation stops before any change", async () => {
+  const w = await world();
+  await claimGeneration(w.ops.api); // a new worker starts
+  await expect(w.env.fence.check()).rejects.toBeInstanceOf(Replaced);
+  request(w, "p", "alpha", "pause");
+  await expect(handleRequests(w.env)).rejects.toBeInstanceOf(Replaced);
+  expect(state(w, "p").state).toBe("queued");
+  await expect(w.env.gql(OPS.stop, { id: "a1" })).rejects.toBeInstanceOf(Replaced);
+  expect(w.railway.calls.some((c) => c.query.startsWith("mutation"))).toBe(false);
+  expect(w.railway.list.find((d) => d.id === "a1")!.deploymentStopped).toBe(false);
+});
+
+test("work for one app runs one job at a time; different apps run side by side", async () => {
+  const w = await world();
+  const log: string[] = [];
+  const job = (name: string, ms: number) => async () => {
+    log.push(`${name}:start`);
+    await Bun.sleep(ms);
+    log.push(`${name}:end`);
+  };
+  await Promise.all([forApp(w.env, "alpha", job("a1", 30)), forApp(w.env, "alpha", job("a2", 5)), forApp(w.env, "beta", job("b1", 5))]);
+  expect(log.indexOf("a1:end")).toBeLessThan(log.indexOf("a2:start"));
+  expect(log.indexOf("b1:end")).toBeLessThan(log.indexOf("a1:end"));
+});
+
+// --- 4. Resume that is still starting is reported as such ---------------------
+
+test("a resume whose app has not come up yet is reported as still starting, and the pause record stays", async () => {
+  const w = await world([dep(PA, "a1", "REMOVED"), dep(PB, "b1", "SUCCESS")], { redeployStatus: "DEPLOYING", resumeWaitMs: 0 });
+  w.ops.table("app_state").set("alpha", { $id: "alpha", slug: "alpha", pausedDeploymentId: "a1", pausedAt: "x" });
+  request(w, "r", "alpha", "resume");
   await handleRequests(w.env);
-  const row = w.dash.table("requests").get("r1")!;
-  expect(row.state).toBe("refused");
-  expect(String(row.error)).toContain("Nothing was changed");
-  expect(w.railway.calls.some((c) => c.field.startsWith("deployment") && c.field !== "deployments" && c.field !== "deployment")).toBe(false);
-  expect(w.railway.list[0]!.deploymentStopped).toBe(false);
+  await settle(w.env);
+  expect(state(w, "r").state).toBe("starting");
+  expect(w.ops.table("app_state").get("alpha")).toBeTruthy();
+  expect(w.dash.table("app_status").get("alpha")!.status).toBe("deploying");
 });
 
-test("a fresh pause request runs, saves the serving version, and the app shows Paused", async () => {
-  const w = world();
-  request(w, "r2", "pause", realNow() - 1000);
+// --- 5. A slow action never expires other requests ------------------------------
+
+test("a slow resume does not hold up another app, and a request waiting behind its own app still runs", async () => {
+  const w = await world([dep(PA, "a1", "REMOVED"), dep(PB, "b1", "SUCCESS")], { redeployStatus: "DEPLOYING", resumeWaitMs: 200 });
+  w.ops.table("app_state").set("alpha", { $id: "alpha", slug: "alpha", pausedDeploymentId: "a1", pausedAt: "x" });
+  request(w, "slow", "alpha", "resume");
+  request(w, "other", "beta", "pause");
+  request(w, "behind", "alpha", "pause");
+  expect(await handleRequests(w.env)).toBe(3);
+  // All three were accepted at once; none waits in "queued".
+  for (const id of ["slow", "other", "behind"]) expect(state(w, id).state).toBe("running");
+  // Much later than any deadline, the queued work still runs.
+  Date.now = () => realNow() + ACT_DEADLINE_MS * 4;
+  await settle(w.env);
+  expect(state(w, "other").state).toBe("done");
+  expect(state(w, "slow").state).toBe("starting");
+  expect(state(w, "behind").state).toBe("done");
+  expect(Number(state(w, "other").updatedAtMs)).toBeLessThanOrEqual(Number(state(w, "slow").updatedAtMs));
+}, 30_000);
+
+test("a request older than the deadline when the worker first takes it is refused, with nothing changed", async () => {
+  const w = await world();
+  request(w, "old", "alpha", "pause", realNow() - ACT_DEADLINE_MS - 5000);
   await handleRequests(w.env);
-  expect(w.dash.table("requests").get("r2")!.state).toBe("done");
-  expect(w.ops.table("app_state").get("fixture")!.pausedDeploymentId).toBe("d1");
-  expect(w.dash.table("app_status").get("fixture")!.status).toBe("paused");
-  expect(w.ops.rows("app_locks")).toEqual([]);
+  await settle(w.env);
+  expect(state(w, "old").state).toBe("refused");
+  expect(w.railway.calls.some((c) => c.query.startsWith("mutation"))).toBe(false);
 });
 
-// --- 3. Stuck rows never block the queue ----------------------------------------
+// --- 3. Recovery -------------------------------------------------------------
 
-test("a request whose claim is stale is closed as not run, and the next one still runs", async () => {
-  const w = world();
-  request(w, "stuck", "pause", realNow() - 30_000);
-  w.ops.table("request_claims").set("stuck", { $id: "stuck", claimedAtMs: String(realNow() - CLAIM_TTL_MS - 1000) });
-  request(w, "next", "pause", realNow() - 1000);
-  await handleRequests(w.env);
-  expect(w.dash.table("requests").get("stuck")!.state).toBe("refused");
-  expect(String(w.dash.table("requests").get("stuck")!.error)).toContain("Nothing was changed");
-  expect(w.dash.table("requests").get("next")!.state).toBe("done");
-});
-
-test("a request left running by a stopped worker gets a final state from Railway's view", async () => {
-  const w = world([dep("d1", "SUCCESS", true)]);
-  w.ops.table("app_state").set("fixture", { $id: "fixture", slug: "fixture", pausedDeploymentId: "d1", pausedAt: "x" });
+test("recovery finishes requests a stopped worker left running, from Railway's view", async () => {
+  const w = await world([dep(PA, "a1", "SUCCESS", true), dep(PB, "b1", "DEPLOYING")]);
+  w.ops.table("app_state").set("alpha", { $id: "alpha", slug: "alpha", pausedDeploymentId: "a1", pausedAt: "x" });
   const old = String(realNow() - STRANDED_MS - 1000);
-  w.dash.table("requests").set("p", { $id: "p", slug: "fixture", action: "pause", state: "running", updatedAtMs: old });
-  w.dash.table("requests").set("r", { $id: "r", slug: "fixture", action: "resume", state: "running", updatedAtMs: old });
-  w.dash.table("requests").set("young", { $id: "young", slug: "fixture", action: "pause", state: "running", updatedAtMs: String(realNow()) });
-  expect(await recoverStranded(w.env)).toBe(2);
-  expect(w.dash.table("requests").get("p")!.state).toBe("done"); // the app is paused
-  expect(w.dash.table("requests").get("r")!.state).toBe("failed"); // it is not running
-  expect(w.dash.table("requests").get("young")!.state).toBe("running");
-});
-
-test("a running request whose app lock is still live is left alone", async () => {
-  const w = world();
-  w.ops.table("app_locks").set("fixture", { $id: "fixture", slug: "fixture", owner: "someone", until: String(realNow() + LOCK_MS) });
-  w.dash.table("requests").set("p", { $id: "p", slug: "fixture", action: "pause", state: "running", updatedAtMs: String(realNow() - STRANDED_MS - 1000) });
-  expect(await recoverStranded(w.env)).toBe(0);
-});
-
-// --- 5. Locks ---------------------------------------------------------------------
-
-test("only one action holds an app's lock, and a finished action never removes another's lock", async () => {
-  const w = world();
-  let release!: () => void;
-  const first = withAppLock(w.env, "fixture", () => new Promise<void>((r) => (release = r)));
-  await Bun.sleep(5);
-  await expect(withAppLock(w.env, "fixture", async () => {})).rejects.toThrow("still running");
-  // The first holder's lock is taken over by someone else (say it expired).
-  w.ops.table("app_locks").set("fixture", { $id: "fixture", slug: "fixture", owner: "other", until: String(realNow() + LOCK_MS) });
-  release();
-  await first;
-  expect(w.ops.table("app_locks").get("fixture")!.owner).toBe("other");
-});
-
-test("two workers taking over the same expired lock: only one gets it", async () => {
-  const w = world();
-  w.ops.table("app_locks").set("fixture", { $id: "fixture", slug: "fixture", owner: "dead", until: String(realNow() - 1000) });
-  let inside = 0;
-  let most = 0;
-  const run = () => withAppLock(w.env, "fixture", async () => {
-    inside++;
-    most = Math.max(most, inside);
-    await Bun.sleep(10);
-    inside--;
-  }).then(() => "ran", () => "busy");
-  const results = await Promise.all([run(), run()]);
-  expect(most).toBe(1);
-  expect(results.filter((r) => r === "ran").length).toBeGreaterThanOrEqual(1);
-  expect(w.ops.rows("app_locks").filter((r) => r.$id === "fixture")).toEqual([]);
-});
-
-test("a takeover row left by a stopped worker expires and does not block the app forever", async () => {
-  const w = world();
-  const until = String(realNow() - 1000);
-  w.ops.table("app_locks").set("fixture", { $id: "fixture", slug: "fixture", owner: "dead", until });
-  const base = createHash("sha256").update(`dead|${until}`).digest("hex").slice(0, 24);
-  w.ops.table("app_locks").set(`t-${base}-0`, { $id: `t-${base}-0`, slug: "fixture", owner: "crashed", until: String(realNow() - 1000) });
-  let ran = false;
-  await withAppLock(w.env, "fixture", async () => void (ran = true));
-  expect(ran).toBe(true);
-  // The dead worker's takeover row is left as it was; the lock itself is free.
-  expect(w.ops.rows("app_locks").map((r) => r.$id)).toEqual([`t-${base}-0`]);
+  const t = w.dash.table("requests");
+  t.set("p", { $id: "p", slug: "alpha", action: "pause", state: "running", updatedAtMs: old });
+  t.set("r", { $id: "r", slug: "alpha", action: "resume", state: "running", updatedAtMs: old });
+  t.set("d", { $id: "d", slug: "beta", action: "resume", state: "running", updatedAtMs: old });
+  t.set("young", { $id: "young", slug: "alpha", action: "pause", state: "running", updatedAtMs: String(realNow()) });
+  t.set("mine", { $id: "mine", slug: "alpha", action: "pause", state: "running", updatedAtMs: old });
+  w.env.runtime.taken.add("mine"); // this process is still on it
+  expect(await recoverStranded(w.env)).toBe(3);
+  expect(state(w, "p").state).toBe("done"); // the app is paused
+  expect(state(w, "r").state).toBe("failed"); // it is not running
+  expect(state(w, "d").state).toBe("starting"); // deploying is not a finished resume
+  expect(state(w, "young").state).toBe("running");
+  expect(state(w, "mine").state).toBe("running");
 });

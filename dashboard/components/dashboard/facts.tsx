@@ -49,7 +49,7 @@ export async function CostFact() {
     const period = { accountTotal: got.p.accountTotal ?? 0, start: got.p.periodStart ?? "", end: got.p.periodEnd ?? "" };
     const share = Math.min(1, total / PLAN_MINIMUM_USD);
     return (
-      <Fact label="Cost this month">
+      <Fact label="Cost this period">
         <p className="db-fact-value">≈ {money(total)}</p>
         <div className="db-meter" role="img" aria-label={`${Math.round(share * 100)}% of the $${PLAN_MINIMUM_USD} plan minimum`}>
           <span style={{ width: `${share * 100}%` }} />
@@ -65,7 +65,7 @@ export async function CostFact() {
   } catch (error) {
     logFailure("cost", error);
     return (
-      <Fact label="Cost this month">
+      <Fact label="Cost this period">
         <BlockError what="the cost" />
       </Fact>
     );

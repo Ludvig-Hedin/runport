@@ -234,9 +234,9 @@ await setVars(pins.workerServiceId, {
   WORKER_REQUEST_KEY: requestKey,
   NEXT_TELEMETRY_DISABLED: "1",
   ...(railwayToken ? { RAILWAY_API_TOKEN: railwayToken } : {}),
-  ...(test ? { RAILWAY_TEST_PROJECTS: pins.testRailwayProjectIds!.join(",") } : {}),
+  ...(test ? { WORKER_TESTBED: "1", RAILWAY_TEST_PROJECTS: pins.testRailwayProjectIds!.join(",") } : {}),
 });
-await dropVars(pins.workerServiceId, test ? ["RUNPORT_APP_KEYS"] : ["RUNPORT_APP_KEYS", "RAILWAY_TEST_PROJECTS"]);
+await dropVars(pins.workerServiceId, test ? ["RUNPORT_APP_KEYS"] : ["RUNPORT_APP_KEYS", "WORKER_TESTBED", "RAILWAY_TEST_PROJECTS"]);
 const instance = (s: string, i: Record<string, unknown>) =>
   railwayApi("mutation($s: String!, $e: String!, $i: ServiceInstanceUpdateInput!) { serviceInstanceUpdate(serviceId: $s, environmentId: $e, input: $i) }", { s, e: pins.environmentId, i });
 await instance(pins.serviceId, { sleepApplication: true });

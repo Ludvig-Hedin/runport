@@ -20,16 +20,35 @@ export async function railwayApi<T>(query: string, variables: object): Promise<T
   return body.data;
 }
 
-/** Railway now and then refuses a new project for a moment: try again a few times. */
+/**
+ * Railway now and then refuses a new project for a moment: try again a few
+ * times. Before each retry, look the project up by its unique name, in case
+ * the refused attempt made it after all; then that one is used (and the
+ * caller records it), never a second one.
+ */
 export async function createRailwayProject(name: string, workspaceId: string): Promise<{ id: string; environmentId: string }> {
-  type Created = { id: string; environments: { edges: { node: { id: string; name: string } }[] } };
+  type Created = { id: string; name?: string; environments: { edges: { node: { id: string; name: string } }[] } };
+  const production = (p: Created) => ({ id: p.id, environmentId: p.environments.edges.find((e) => e.node.name === "production")!.node.id });
+  const byName = async () => {
+    const list = await railwayApi<{ workspace: { projects: { edges: { node: Created }[] } } }>(
+      "query($w: String!) { workspace(workspaceId: $w) { projects { edges { node { id name environments { edges { node { id name } } } } } } } }",
+      { w: workspaceId },
+    );
+    const found = list.workspace.projects.edges.filter((e) => e.node.name === name);
+    if (found.length > 1) throw new Error(`More than one Railway project is named ${name}. Nothing else was made.`);
+    return found[0]?.node ?? null;
+  };
   for (let attempt = 1; ; attempt++) {
+    if (attempt > 1) {
+      const made = await byName().catch(() => null);
+      if (made) return production(made);
+    }
     try {
       const r = await railwayApi<{ projectCreate: Created }>(
         "mutation($i: ProjectCreateInput!) { projectCreate(input: $i) { id environments { edges { node { id name } } } } }",
         { i: { name, workspaceId } },
       );
-      return { id: r.projectCreate.id, environmentId: r.projectCreate.environments.edges.find((e) => e.node.name === "production")!.node.id };
+      return production(r.projectCreate);
     } catch (error) {
       if (attempt >= 6) throw error;
       await Bun.sleep(15_000);

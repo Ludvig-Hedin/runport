@@ -92,9 +92,12 @@ export async function workspaceProjects(gql: Gql, workspaceId: string): Promise<
   return data.workspace.projects.edges.map(({ node }) => toProject(node));
 }
 
+/** The one project read the testbed guard allows. */
+export const PROJECT_BY_ID = `query($id: String!) { project(id: $id) { ${PROJECT_FIELDS} } }`;
+
 /** One project, by id. */
 export async function projectById(gql: Gql, id: string): Promise<RailwayProject | null> {
-  const data = await gql<{ project: ProjectNode | null }>(`query($id: String!) { project(id: $id) { ${PROJECT_FIELDS} } }`, { id });
+  const data = await gql<{ project: ProjectNode | null }>(PROJECT_BY_ID, { id });
   return data.project ? toProject(data.project) : null;
 }
 

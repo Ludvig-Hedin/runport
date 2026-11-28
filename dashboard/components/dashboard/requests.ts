@@ -14,10 +14,11 @@ export async function ask(slug: string, action: "pause" | "resume"): Promise<str
   return body.id;
 }
 
-const FINAL = new Set(["done", "failed", "refused"]);
+/** "starting": resumed, but the app had not come up yet when the worker stopped waiting. */
+const FINAL = new Set(["done", "starting", "failed", "refused"]);
 /**
- * The worker never starts an action more than 2.5 minutes after the request
- * was made (the worker's ACT_DEADLINE_MS, checked right before acting).
+ * The worker never accepts a request more than 2.5 minutes after it was made
+ * (its ACT_DEADLINE_MS, checked right before it moves the request on).
  * Only a request still queued well past that can be called "not run".
  */
 const EXPIRED_AFTER_MS = 4 * 60 * 1000;
@@ -34,7 +35,7 @@ export async function follow(id: string, onUpdate: (view: RequestView) => void =
     if (view) {
       onUpdate(view);
       if (FINAL.has(view.state)) {
-        if (view.state !== "done") throw new Error(view.error ?? "The worker could not do this.");
+        if (view.state !== "done" && view.state !== "starting") throw new Error(view.error ?? "The worker could not do this.");
         return view;
       }
       if (view.state === "queued" && Date.now() - started > EXPIRED_AFTER_MS) {

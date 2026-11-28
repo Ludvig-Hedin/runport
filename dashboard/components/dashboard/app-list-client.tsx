@@ -48,12 +48,16 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
     setBusy({ slug: row.slug, action });
     setRowError(null);
     try {
-      await follow(await ask(row.slug, action));
-      setStatus(row.slug, action === "pause" ? "paused" : "deploying");
+      const result = await follow(await ask(row.slug, action));
+      const stillStarting = result.state === "starting";
+      setStatus(row.slug, action === "pause" ? "paused" : stillStarting ? "deploying" : "live");
       polls.current = 0;
       // The worker has already written the app's new status: show it.
       router.refresh();
-      toast.show(action === "pause" ? `${row.name} is paused.` : `${row.name} is starting.`);
+      toast.show(
+        action === "pause" ? `${row.name} is paused.` : stillStarting ? `${row.name} is still starting. This page updates when it’s up.` : `${row.name} is running again.`,
+        stillStarting ? 5000 : undefined,
+      );
     } catch (error) {
       setRowError({ slug: row.slug, message: `Couldn’t ${action} ${row.name}. ${(error as Error).message}` });
     } finally {
@@ -117,7 +121,7 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
                   </dd>
                 </div>
                 <div>
-                  <dt>Cost this month</dt>
+                  <dt>Cost this period</dt>
                   <dd>{row.costUsd === null ? <span className="db-muted db-small">Couldn’t load</span> : `≈ ${money(row.costUsd)}`}</dd>
                 </div>
                 <div>
@@ -148,12 +152,24 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
 
               <div className="db-app-actions">
                 {row.url ? (
-                  <a className="db-btn db-btn-sm db-btn-primary" href={row.url} target="_blank" rel="noreferrer">
+                  // While paused, Open stays but steps back: the app is not reachable.
+                  <a
+                    className={`db-btn db-btn-sm ${row.status === "paused" ? "db-btn-secondary" : "db-btn-primary"}`}
+                    href={row.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-describedby={row.status === "paused" ? `paused-${row.slug}` : undefined}
+                  >
                     Open
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                       <path d="M7 17 17 7M9 7h8v8" />
                     </svg>
                   </a>
+                ) : null}
+                {row.url && row.status === "paused" ? (
+                  <span id={`paused-${row.slug}`} className="db-app-open-note">
+                    Paused
+                  </span>
                 ) : null}
                 {row.problem ? null : row.status === "paused" ? (
                   <button type="button" className="db-btn db-btn-sm db-btn-secondary" disabled={!!busy} aria-busy={mine || undefined} onClick={() => act(row, "resume")}>

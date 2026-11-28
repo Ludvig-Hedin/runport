@@ -77,11 +77,9 @@ export const OPS_TABLES: TableSpec[] = [
       text("environmentId", 64), text("serviceId", 64), text("appwriteProjectId", 64), text("analyticsSiteId", 64),
     ],
   },
-  // One row per app while an action runs on it (pause or resume).
-  { id: "app_locks", name: "App locks", columns: [text("slug", 64, true), text("until", 16, true), text("owner", 32)] },
-  // One row per request a worker instance has taken, so none runs twice.
-  { id: "request_claims", name: "Request claims", columns: [text("claimedAtMs", 16, true)] },
   // One row per owner proof the worker has used, so none works twice.
   { id: "used_proofs", name: "Used proofs", columns: [text("usedAtMs", 16, true)] },
+  // The current worker generation: only the process holding it may write.
+  { id: "worker_state", name: "Worker state", columns: [text("gen", 32, true), text("startedAtMs", 16, true)] },
   { id: "app_state", name: "App state", columns: [text("slug", 64, true), text("pausedDeploymentId", 64), text("pausedAt", 32)] },
 ];

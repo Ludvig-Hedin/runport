@@ -12,7 +12,7 @@
 //   bun src/dashboard-fixture.ts create <new dir>   (the dir must not exist)
 //   bun src/dashboard-fixture.ts remove <dir>
 // Run with PLATFORM_KEYCHAIN_SERVICE=runport-prod PLATFORM_APPWRITE_ENDPOINT=https://admin.runport.app/v1.
-import { cp, mkdir, readdir, readFile, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { AppwriteAdmin } from "./appwrite-admin";
 import { config } from "./config";
@@ -20,7 +20,7 @@ import { createRailwayProject, railwayApi } from "./railway-api";
 import { consoleSession } from "./sync-dashboard";
 
 const MARKER = "runport-dashboard-fixture-v1";
-type State = { marker: string; slug: string; dir: string; appwriteProjectId?: string; railwayProjectId?: string; workspaceId: string; files?: string[]; generated?: string[] };
+type State = { marker: string; slug: string; dir: string; appwriteProjectId?: string; railwayProjectId?: string; workspaceId: string; files?: string[] };
 
 const [command, dirArg] = process.argv.slice(2);
 if (!dirArg || (command !== "create" && command !== "remove")) throw new Error("Usage: bun src/dashboard-fixture.ts create|remove <dir>");
@@ -52,13 +52,11 @@ if (command === "remove") {
       await railwayApi("mutation($id: String!) { projectDelete(id: $id) }", { id: state.railwayProjectId });
     } else if (p) console.warn(`Kept Railway project ${state.railwayProjectId}: it does not look like this fixture.`);
   }
-  // Only the files create recorded as it made them, the dependency folders it
-  // recorded before installing, then folders left empty. Anything else stays.
+  // Only the files create recorded as it made them (the template's files and
+  // what its own install made), then folders left empty. Anything else stays.
   const made = (state.files ?? []).map((f) => join(dir, f)).filter((f) => f.startsWith(`${dir}/`));
   for (const f of made) await unlink(f).catch(() => {});
-  for (const g of (state.generated ?? []).map((f) => join(dir, f))) {
-    if (g.startsWith(`${dir}/${state.slug}/`) && g.endsWith("/node_modules")) await rm(g, { recursive: true, force: true });
-  }
+
   const dirs = [...new Set(made.flatMap((f) => { const out: string[] = []; let d = f; while ((d = d.slice(0, d.lastIndexOf("/"))) && d.startsWith(dir) && d !== dir) out.push(d); return out; }))];
   for (const d of dirs.sort((a, b) => b.length - a.length)) await rmdir(d).catch(() => {});
   await unlink(join(dir, ".platform.json")).catch(() => {});
@@ -102,14 +100,27 @@ async function templateFiles(d: string): Promise<string[]> {
 await record({ files: await templateFiles(template) });
 await cp(template, folder, { recursive: true, filter: (src) => !skip(src) });
 const env = { ...process.env, APPWRITE_ENDPOINT: config.endpoint, APPWRITE_PROJECT_ID: slug, APPWRITE_API_KEY: seedKey };
-// The dependency folder the install makes, recorded before it exists.
+// The dependency folder: it must not exist before, and right after the
+// fixture's own install finishes, every file in it is recorded as made by
+// that install. Remove deletes exactly those files and nothing else.
 if (await exists(join(folder, "node_modules"))) throw new Error("The fixture folder already has dependencies; it was not made by this run.");
-await record({ generated: [join(slug, "node_modules")] });
 for (const step of [["bun", "install"], ["bun", "run", "setup"]]) {
   const proc = Bun.spawn(step, { cwd: folder, env, stdout: "ignore", stderr: "pipe" });
   const code = await proc.exited;
+  if (step[1] === "install" && (await exists(join(folder, "node_modules")))) {
+    await record({ files: [...(state.files ?? []), ...(await listFiles(join(folder, "node_modules")))] });
+  }
   if (code !== 0) console.error((await new Response(proc.stderr).text()).split("\n").filter((l) => /error/i.test(l)).slice(0, 3).join("\n").slice(0, 400));
   if (code !== 0) throw new Error(`${step.join(" ")} failed in the fixture.`);
+}
+async function listFiles(d: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const e of await readdir(d, { withFileTypes: true })) {
+    const full = join(d, e.name);
+    if (e.isDirectory()) out.push(...(await listFiles(full)));
+    else out.push(full.slice(dir.length + 1));
+  }
+  return out;
 }
 const api = async (method: string, path: string, body?: unknown, form?: FormData) => {
   const res = await fetch(`${config.endpoint}${path}`, {

@@ -1,15 +1,17 @@
-import { createHash, randomBytes } from "node:crypto";
 import { type AppwriteApi } from "../ops/appwrite-rest";
 import { SafeError } from "../ops/errors";
 import { type Gql, deployments, hostingStatus, type HostingStatus, isServing, type Pins, resumeHosting, stopHosting, waitUntilServing } from "../ops/hosting";
 import { checkPins, duplicateSlugs } from "../ops/pins";
 import { PLATFORM_PROJECTS, type RailwayProject } from "./railway";
 import { type Row, rows } from "./rows";
+import type { Fence } from "./fence";
 import type { RailwaySource } from "./source";
 
 // The worker's actions on apps: status, pause and resume. It runs only in the
 // private worker service, which holds the Railway token and the key to the
-// private "runport-ops" project (pins, pause records, locks, used proofs).
+// private "runport-ops" project (pins, pause records, used proofs). Exactly
+// one worker process writes (lib/worker/fence.ts), and within it every
+// action, and every status write, for one app runs one at a time.
 // Delete is not part of this release.
 
 export type WorkerEnv = {
@@ -25,7 +27,26 @@ export type WorkerEnv = {
   ops: AppwriteApi;
   /** Private key that opens sealed owner requests. */
   requestKey: string;
+  /** This process's generation: checked before every write. */
+  fence: Fence;
+  /** In-memory state of this one process. */
+  runtime: Runtime;
 };
+
+export type Runtime = {
+  /** Per app: the tail of its queue of work. */
+  queues: Map<string, Promise<void>>;
+  /** Per app: how many queued or running jobs. */
+  busy: Map<string, number>;
+  /** Requests this process has taken. */
+  taken: Set<string>;
+  /** Set once a newer worker generation was found: this process must stop. */
+  replaced: boolean;
+  /** Tests only: a shorter Resume wait. */
+  resumeWaitMs?: number;
+};
+
+export const newRuntime = (): Runtime => ({ queues: new Map(), busy: new Map(), taken: new Set(), replaced: false });
 
 export type AppPins = {
   slug: string; name: string; repoUrl: string | null; workspaceId: string;
@@ -92,75 +113,32 @@ export async function verifiedApp(env: WorkerEnv, slug: string): Promise<WorkerA
   return app;
 }
 
-// --- One action per app at a time ----------------------------------------------
-
-/** A lock lives this long unless its holder renews it; holders renew every RENEW_MS. */
-export const LOCK_MS = 2 * 60 * 1000;
-const RENEW_MS = 20 * 1000;
-const BUSY = "Another action on this app is still running. Try again in a moment.";
-
-/** True while some worker holds a live lock on the app. */
-export async function lockHeld(env: WorkerEnv, slug: string): Promise<boolean> {
-  const held = await rows(env.ops, "app_locks").get(slug);
-  return !!held && Number(held.until) > Date.now();
-}
+// --- One app's work at a time ---------------------------------------------------
 
 /**
- * Runs `fn` while holding the app's lock row in the ops project.
- * - Taking it: creating the row is atomic, so only one worker gets it.
- * - Renewing: every 20 s while `fn` runs, so it never expires mid-action.
- * - Taking over an expired lock: only the worker that atomically creates the
- *   takeover row for that exact lock holder may clear it, so two workers can
- *   never both take over.
- * - Releasing: only if the row still names this holder (never someone else's).
+ * Runs `fn` after everything already queued for the app. Different apps run
+ * side by side. Only this process writes (see fence.ts), so this queue is
+ * the whole lock: no lock rows, no read-then-write races between workers.
  */
-export async function withAppLock<T>(env: WorkerEnv, slug: string, fn: () => Promise<T>): Promise<T> {
-  const locks = rows(env.ops, "app_locks");
-  const owner = randomBytes(8).toString("hex");
-  const until = () => String(Date.now() + LOCK_MS);
-  const take = () => locks.create(slug, { slug, owner, until: until() });
-  let takeover: string | null = null;
-  try {
-    if (!(await take())) {
-      const held = await locks.get(slug);
-      if (held && Number(held.until) > Date.now()) throw new SafeError(BUSY);
-      if (held) {
-        // One takeover row per expired lock (its holder and expiry): only the
-        // worker that atomically creates it may clear that lock. Takeover rows
-        // are never deleted by anyone but their creator; if a creator stopped
-        // and its row expired, the next worker uses the next numbered row.
-        const base = createHash("sha256").update(`${String(held.owner)}|${String(held.until)}`).digest("hex").slice(0, 24);
-        for (let k = 0; k < 5 && !takeover; k++) {
-          const id = `t-${base}-${k}`;
-          if (await locks.create(id, { slug, owner, until: until() })) takeover = id;
-          else {
-            const other = await locks.get(id);
-            if (other && Number(other.until) > Date.now()) throw new SafeError(BUSY);
-          }
-        }
-        if (!takeover) throw new SafeError(BUSY);
-        const again = await locks.get(slug);
-        if (again && again.owner === held.owner && again.until === held.until) await locks.remove(slug);
-      }
-      // Taking the lock is one atomic create: even if two workers got this far,
-      // only one of them holds it.
-      if (!(await take())) throw new SafeError(BUSY);
-    }
-  } catch (error) {
-    if (takeover) await locks.remove(takeover).catch(() => {});
-    throw error;
-  }
-  const renew = setInterval(() => {
-    void locks.get(slug).then((cur) => (cur?.owner === owner ? locks.update(slug, { until: until() }) : undefined)).catch(() => {});
-  }, RENEW_MS);
-  try {
-    return await fn();
-  } finally {
-    clearInterval(renew);
-    const cur = await locks.get(slug).catch(() => null);
-    if (cur?.owner === owner) await locks.remove(slug).catch(() => {});
-    if (takeover) await locks.remove(takeover).catch(() => {});
-  }
+export function forApp<T>(env: WorkerEnv, slug: string, fn: () => Promise<T>): Promise<T> {
+  const { queues, busy } = env.runtime;
+  busy.set(slug, (busy.get(slug) ?? 0) + 1);
+  const run = (queues.get(slug) ?? Promise.resolve()).then(fn);
+  const tail = run.then(() => {}, () => {}).finally(() => {
+    const left = (busy.get(slug) ?? 1) - 1;
+    if (left) busy.set(slug, left);
+    else busy.delete(slug);
+    if (queues.get(slug) === tail) queues.delete(slug);
+  });
+  queues.set(slug, tail);
+  return run;
+}
+
+export const isBusy = (env: WorkerEnv, slug: string) => (env.runtime.busy.get(slug) ?? 0) > 0;
+
+/** Waits until every queued job has finished (tests, shutdown). */
+export async function settle(env: WorkerEnv): Promise<void> {
+  while (env.runtime.queues.size) await Promise.all(env.runtime.queues.values());
 }
 
 // --- Pause and resume ----------------------------------------------------------
@@ -169,43 +147,48 @@ export async function withAppLock<T>(env: WorkerEnv, slug: string, fn: () => Pro
 export async function pauseApp(env: WorkerEnv, app: WorkerApp): Promise<void> {
   const state = rows(env.ops, "app_state");
   const slug = app.pins.slug;
-  const stopped = await stopHosting(env.gql, toPins(app.pins), {
-    beforeStop: (serving) => state.upsert(slug, { slug, pausedDeploymentId: serving.id, pausedAt: new Date().toISOString() }).then(() => {}),
-  });
+  const save = async (deploymentId: string | null) => {
+    await env.fence.check();
+    await state.upsert(slug, { slug, pausedDeploymentId: deploymentId, pausedAt: new Date().toISOString() });
+  };
+  const stopped = await stopHosting(env.gql, toPins(app.pins), { beforeStop: (serving) => save(serving.id) });
   // Nothing was serving (only a build, or already stopped): still mark the app
   // as paused, keeping a deployment saved by an earlier pause.
-  if (!stopped && !(await state.get(slug))) await state.upsert(slug, { slug, pausedDeploymentId: null, pausedAt: new Date().toISOString() });
+  if (!stopped && !(await state.get(slug))) await save(null);
 }
 
 /** How long resume waits for the paused version to serve again before reporting. */
-const RESUME_WAIT_MS = 4 * 60 * 1000;
+export const RESUME_WAIT_MS = 4 * 60 * 1000;
 
 /**
  * Starts exactly the paused deployment again. The pause record is cleared
  * only once the new deployment serves; if it fails, the record stays so
- * Resume can be tried again.
+ * Resume can be tried again. "starting": it had not served yet when the wait
+ * ran out; the status refresh clears the record once it does.
  */
-export async function resumeApp(env: WorkerEnv, app: WorkerApp): Promise<void> {
+export async function resumeApp(env: WorkerEnv, app: WorkerApp, waitMs = env.runtime.resumeWaitMs ?? RESUME_WAIT_MS): Promise<"serving" | "starting"> {
   const state = rows(env.ops, "app_state");
   const row = await state.get(app.pins.slug);
   const started = await resumeHosting(env.gql, toPins(app.pins), (row?.pausedDeploymentId as string | null) ?? null);
-  if (started.already) {
-    await state.remove(app.pins.slug);
-    return;
-  }
-  const result = await waitUntilServing(env.gql, toPins(app.pins), started.id, { timeoutMs: RESUME_WAIT_MS });
+  const result = started.already ? "serving" : await waitUntilServing(env.gql, toPins(app.pins), started.id, { timeoutMs: waitMs });
   if (result === "failed") throw new SafeError("Railway could not start the paused version. It is still saved, so you can try Resume again.");
-  // Still starting after the wait: the status refresh clears the record once it serves.
-  if (result === "serving") await state.remove(app.pins.slug);
+  if (result === "serving") {
+    await env.fence.check();
+    await state.remove(app.pins.slug);
+  }
+  return result;
 }
 
-/** Clears pause records of apps that serve again (resumed slowly, or deployed by hand). */
-export async function clearServedPauseRecords(env: WorkerEnv, apps: WorkerApp[]): Promise<void> {
-  const state = rows(env.ops, "app_state");
-  for (const app of apps) {
-    if (app.status !== "live" && app.status !== "sleeping") continue;
-    if (!(await state.get(app.pins.slug)) || (await lockHeld(env, app.pins.slug))) continue;
-    // Re-check on Railway right now, not from the earlier list.
-    if ((await deployments(env.gql, toPins(app.pins))).some(isServing)) await state.remove(app.pins.slug);
-  }
+/**
+ * Clears the pause record of an app that serves again (resumed slowly, or
+ * deployed by hand). Runs in the app's queue, so never during its actions.
+ */
+export function clearServedPauseRecord(env: WorkerEnv, app: WorkerApp): Promise<void> {
+  return forApp(env, app.pins.slug, async () => {
+    const state = rows(env.ops, "app_state");
+    if (!(await state.get(app.pins.slug))) return;
+    if (!(await deployments(env.gql, toPins(app.pins))).some(isServing)) return;
+    await env.fence.check();
+    await state.remove(app.pins.slug);
+  });
 }

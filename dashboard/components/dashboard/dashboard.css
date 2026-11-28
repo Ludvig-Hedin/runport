@@ -265,6 +265,11 @@
 }
 /* Room for "Pausing…" and "Resuming…", so nothing next to it moves. */
 .db-app-actions .db-btn-secondary { min-width: 148px; }
+.db-app-open-note {
+  margin-left: -2px;
+  color: var(--ink3);
+  font-size: 13px;
+}
 .db-app-soon {
   color: var(--ink3);
   font-size: 13px;
