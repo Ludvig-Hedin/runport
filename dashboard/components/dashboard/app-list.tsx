@@ -10,7 +10,11 @@ export async function AppList() {
     return <AppListClient initialRows={rows} now={Date.now()} />;
   } catch (error) {
     logFailure("apps", error);
-    return <BlockError what="your apps" />;
+    return (
+      <div className="db-apps-error">
+        <BlockError what="your apps" />
+      </div>
+    );
   }
 }
 

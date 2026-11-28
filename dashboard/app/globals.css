@@ -7,7 +7,7 @@
   color-scheme: light dark;
   --ink: light-dark(#111111, #f3f3f3);
   --ink2: light-dark(#5e5e5e, #a6a6a6);
-  --ink3: light-dark(#9a9a9a, #767676);
+  --ink3: light-dark(#737373, #8a8a8a);
   --line: light-dark(#e6e6e6, #262626);
   --bg: light-dark(#ffffff, #0e0e0e);
   --soft: light-dark(#f2f2f2, #1a1a1a);
@@ -49,7 +49,4 @@ button,
 a {
   -webkit-tap-highlight-color: transparent;
 }
-button:focus,
-a:focus {
-  outline: none;
-}
+

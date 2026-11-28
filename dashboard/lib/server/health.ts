@@ -17,20 +17,22 @@ async function probe(url: string): Promise<Health["state"]> {
 
 export async function platformHealth(): Promise<Health[]> {
   const appwrite = (process.env.APPWRITE_ENDPOINT ?? "").replace(/\/+$/, "");
-  const [aw, git, analytics, mail] = await Promise.all([
+  const platform = loadPlatform().catch(() => null);
+  const [aw, git, analytics, mail, hosting] = await Promise.all([
     probe(`${appwrite}/health/version`),
     probe("https://git.runport.app/api/healthz"),
     probe("https://analytics.runport.app/api/heartbeat"),
     // The mail gateway is private to Runport's network; the worker reports its Railway status.
-    loadPlatform().then(
-      (p): Health["state"] => (!p || Date.now() - p.updatedAtMs > STALE_MS || p.mailUp === null ? "unknown" : p.mailUp ? "ok" : "down"),
-      (): Health["state"] => "unknown",
-    ),
+    platform.then((p): Health["state"] => (!p || Date.now() - p.updatedAtMs > STALE_MS || p.mailUp === null ? "unknown" : p.mailUp ? "ok" : "down")),
+    // Hosting: the worker's own report. Old or failing means the app list,
+    // cost and backup cannot be trusted, so it never reads as working.
+    platform.then((p): Health["state"] => (!p || Date.now() - p.updatedAtMs > STALE_MS || p.railwayError ? "down" : "ok")),
   ]);
   return [
     { name: "Appwrite", state: aw, detail: "Sign-in, data and files" },
     { name: "Mail", state: mail, detail: "Login codes and app email" },
     { name: "Git", state: git, detail: "git.runport.app" },
     { name: "Analytics", state: analytics, detail: "Visitor stats" },
+    { name: "Hosting", state: hosting, detail: "App status, cost and backup, read from Railway" },
   ];
 }

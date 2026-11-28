@@ -1,5 +1,6 @@
 "use server";
 
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { publicApi } from "./appwrite";
 import { INVALID_EMAIL, TOO_MANY_ATTEMPTS, isEmail } from "./auth-errors";
@@ -19,6 +20,7 @@ import { routes } from "@/runport.config";
 
 export type CodeState = { step: "email" | "code"; email?: string; error?: string; notice?: string };
 
+const NO_ACCESS_COOKIE = "no_access_email";
 const WRONG_CODE = "That code is not right. Check the email and try again.";
 const EXPIRED_CODE = "This code has expired. Send a new code.";
 
@@ -27,7 +29,12 @@ async function sendCode(email: string): Promise<CodeState> {
   if (!(await allowed("sendCode", email))) return { step: "email", email, error: TOO_MANY_ATTEMPTS };
   // The dashboard only ever emails its owner: anyone else sees the no-access
   // screen and no code is sent.
-  if (!isOwnerEmail(email)) redirect(`/no-access?email=${encodeURIComponent(email)}`);
+  // The typed email travels in a short-lived cookie only this form sets, so
+  // nobody can craft a link that makes the page print some other text.
+  if (!isOwnerEmail(email)) {
+    (await cookies()).set(NO_ACCESS_COOKIE, email.slice(0, 200), { path: "/no-access", httpOnly: true, sameSite: "strict", secure: process.env.NODE_ENV === "production", maxAge: 300 });
+    redirect("/no-access");
+  }
   try {
     // Appwrite's public endpoint, with no key: the dashboard holds none.
     const token = await publicApi.sendEmailCode(email);
