@@ -17,7 +17,7 @@ import { join, resolve } from "node:path";
 import { AppwriteAdmin } from "./appwrite-admin";
 import { config } from "./config";
 import { readSecret } from "./keychain";
-import { railwayApi } from "./railway-api";
+import { createRailwayProject, railwayApi } from "./railway-api";
 import { consoleSession } from "./sync-dashboard";
 
 const MARKER = "runport-dashboard-testbed-v1";
@@ -90,12 +90,7 @@ const record = (patch: Partial<State>) => writeFile(stateFile, `${JSON.stringify
 await record({});
 
 // 1. Railway: its own project with web, worker and the mail sink.
-const created = await railwayApi<{ projectCreate: { id: string; environments: { edges: { node: { id: string; name: string } }[] } } }>(
-  "mutation($i: ProjectCreateInput!) { projectCreate(input: $i) { id environments { edges { node { id name } } } } }",
-  { i: { name: `dtest-${id}`, workspaceId: prod.workspaceId } },
-);
-const projectId = created.projectCreate.id;
-const environmentId = created.projectCreate.environments.edges.find((e) => e.node.name === "production")!.node.id;
+const { id: projectId, environmentId } = await createRailwayProject(`dtest-${id}`, prod.workspaceId);
 await record({ railwayProjectId: projectId, environmentId });
 const service = async (name: string) => (await railwayApi<{ serviceCreate: { id: string } }>("mutation($i: ServiceCreateInput!) { serviceCreate(input: $i) { id } }", { i: { projectId, name } })).serviceCreate.id;
 const webServiceId = await service("web");

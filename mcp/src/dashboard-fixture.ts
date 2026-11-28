@@ -16,7 +16,7 @@ import { cp, mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from "no
 import { join, resolve } from "node:path";
 import { AppwriteAdmin } from "./appwrite-admin";
 import { config } from "./config";
-import { railwayApi } from "./railway-api";
+import { createRailwayProject, railwayApi } from "./railway-api";
 import { consoleSession } from "./sync-dashboard";
 
 const MARKER = "runport-dashboard-fixture-v1";
@@ -87,10 +87,15 @@ await cp(join(import.meta.dir, "..", "..", "templates", "nextjs-appwrite"), fold
   recursive: true,
   filter: (src) => !/(node_modules|\.next|\.env\.local|\.mcp\.json)$/.test(src),
 });
+await record({ files: await walk(folder) });
 const env = { ...process.env, APPWRITE_ENDPOINT: config.endpoint, APPWRITE_PROJECT_ID: slug, APPWRITE_API_KEY: seedKey };
 for (const step of [["bun", "install"], ["bun", "run", "setup"]]) {
-  const proc = Bun.spawn(step, { cwd: folder, env, stdout: "ignore", stderr: "ignore" });
-  if ((await proc.exited) !== 0) throw new Error(`${step.join(" ")} failed in the fixture.`);
+  const proc = Bun.spawn(step, { cwd: folder, env, stdout: "ignore", stderr: "pipe" });
+  const code = await proc.exited;
+  if (code !== 0) console.error((await new Response(proc.stderr).text()).split("\n").filter((l) => /error/i.test(l)).slice(0, 3).join("\n").slice(0, 400));
+  // Record what exists so far, so a failed run can still be removed.
+  await record({ files: await walk(folder) });
+  if (code !== 0) throw new Error(`${step.join(" ")} failed in the fixture.`);
 }
 const api = async (method: string, path: string, body?: unknown, form?: FormData) => {
   const res = await fetch(`${config.endpoint}${path}`, {
@@ -119,13 +124,8 @@ for (const [name, bytes, type] of [
 console.log(`appwrite fixture ${slug} seeded`);
 
 // 2. Railway: its own project in the pinned workspace, one web service, deployed by id.
-const created = await railwayApi<{ projectCreate: { id: string; environments: { edges: { node: { id: string; name: string } }[] } } }>(
-  "mutation($i: ProjectCreateInput!) { projectCreate(input: $i) { id environments { edges { node { id name } } } } }",
-  { i: { name: `${slug}-app`, workspaceId: pins.workspaceId } },
-);
-const projectId = created.projectCreate.id;
+const { id: projectId, environmentId } = await createRailwayProject(`${slug}-app`, pins.workspaceId);
 await record({ railwayProjectId: projectId });
-const environmentId = created.projectCreate.environments.edges.find((e) => e.node.name === "production")!.node.id;
 const service = await railwayApi<{ serviceCreate: { id: string } }>("mutation($i: ServiceCreateInput!) { serviceCreate(input: $i) { id } }", { i: { projectId, name: "web" } });
 const serviceId = service.serviceCreate.id;
 await railwayApi("mutation($i: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $i) }", {

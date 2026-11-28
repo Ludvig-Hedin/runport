@@ -277,10 +277,13 @@
     gap: 24px;
   }
   .db-app-head {
+    min-width: 0;
     flex-direction: column;
+    align-items: stretch;
     gap: 8px;
   }
   .db-app-status {
+    align-self: flex-start;
     flex-direction: row;
     align-items: center;
     gap: 8px;
