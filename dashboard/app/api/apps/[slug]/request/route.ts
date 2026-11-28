@@ -9,10 +9,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ slu
   const guard = await guardOwner(request);
   if ("response" in guard) return guard.response;
   const slug = (await params).slug;
-  const body = (await request.json().catch(() => ({}))) as { action?: string; confirm?: string };
+  const body = (await request.json().catch(() => ({}))) as { action?: string };
   if (!/^[a-z][a-z0-9-]{1,35}$/.test(slug) || !ACTIONS.includes(body.action as Action)) return Response.json({ error: "Unknown request." }, { status: 400 });
   try {
-    const id = await createRequest(slug, body.action as Action, guard.user.$id, body.confirm);
+    const id = await createRequest(slug, body.action as Action, guard.user.$id);
     return Response.json({ id });
   } catch (error) {
     return Response.json({ error: errorMessage(error) }, { status: 502 });

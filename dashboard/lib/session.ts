@@ -14,7 +14,7 @@ export async function getUser(): Promise<Models.User | null> {
 }
 
 /** Signs the browser in by storing the Appwrite session secret in this app's cookie. */
-export async function setSessionCookie(session: Models.Session): Promise<void> {
+export async function setSessionCookie(session: { secret: string; expire: string }): Promise<void> {
   (await cookies()).set(sessionCookieName(), session.secret, {
     path: "/",
     httpOnly: true,

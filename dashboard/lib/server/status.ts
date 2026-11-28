@@ -1,7 +1,7 @@
 import "server-only";
 import { cache } from "react";
 import { Query } from "node-appwrite";
-import { createAdminClient } from "@/lib/appwrite";
+import { createSessionClient } from "@/lib/appwrite";
 import { DATABASE_ID } from "@/lib/schema";
 
 // What the private worker last wrote about the apps and the platform. The
@@ -46,7 +46,8 @@ const n = (v: unknown) => (typeof v === "string" && v !== "" && Number.isFinite(
 const flag = (v: unknown) => (v === "1" ? true : v === "0" ? false : null);
 
 export const loadPlatform = cache(async (): Promise<Platform | null> => {
-  const { tables } = createAdminClient();
+  // As the signed-in owner: these tables are readable only by the owner's account.
+  const { tables } = await createSessionClient();
   try {
     const r = await tables.getRow({ databaseId: DATABASE_ID, tableId: "platform", rowId: "runport" });
     return {
@@ -60,9 +61,10 @@ export const loadPlatform = cache(async (): Promise<Platform | null> => {
 });
 
 export const loadStatus = cache(async (): Promise<StatusRow[]> => {
-  const { tables } = createAdminClient();
+  // As the signed-in owner: these tables are readable only by the owner's account.
+  const { tables } = await createSessionClient();
   const res = await tables.listRows({ databaseId: DATABASE_ID, tableId: "app_status", queries: [Query.limit(500)] });
-  return res.rows.map((r) => ({
+  return res.rows.map((r: Record<string, unknown>) => ({
     slug: String(r.slug), name: String(r.name), url: s(r.url), status: (s(r.status) ?? "unknown") as AppStatus, problem: s(r.problem),
     deleting: r.deleting === "1", lastDeployAt: s(r.lastDeployAt), costUsd: n(r.costUsd), repoUrl: s(r.repoUrl), analyticsSiteId: s(r.analyticsSiteId),
     updatedAtMs: n(r.updatedAtMs) ?? 0,

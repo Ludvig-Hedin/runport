@@ -1,8 +1,8 @@
 // Runport's private ops worker. It runs as its own Railway service with no
 // public address, next to the public dashboard, and is the only place that
-// holds the Railway workspace token and the per-app Appwrite keys. It keeps
-// the dashboard's status tables fresh and carries out verified owner
-// requests (pause, resume, delete, counts). Start: bun worker/main.ts
+// holds the Railway workspace token and the key to the private ops project.
+// It keeps the dashboard's status tables fresh and carries out verified owner
+// requests (pause and resume). Start: bun worker/main.ts
 import { appwriteApi } from "../lib/ops/appwrite-rest";
 import { makeGql } from "../lib/worker/railway";
 import { handleRequests, refreshStatus } from "../lib/worker/jobs";
@@ -15,12 +15,6 @@ const need = (name: string) => {
 };
 
 const endpoint = need("APPWRITE_ENDPOINT").replace(/\/+$/, "");
-let appKeys: WorkerEnv["appKeys"] = {};
-try {
-  appKeys = JSON.parse(process.env.RUNPORT_APP_KEYS ?? "{}");
-} catch {
-  console.error("[worker] RUNPORT_APP_KEYS is not valid JSON; no app actions possible.");
-}
 const env: WorkerEnv = {
   endpoint,
   workspaceId: need("RAILWAY_WORKSPACE_ID"),
@@ -28,7 +22,6 @@ const env: WorkerEnv = {
   gql: makeGql(process.env.RAILWAY_API_TOKEN),
   dash: appwriteApi(endpoint, need("DASHBOARD_PROJECT_ID"), need("DASHBOARD_WORKER_KEY")),
   ops: appwriteApi(endpoint, need("OPS_PROJECT_ID"), need("OPS_KEY")),
-  appKeys,
   requestKey: Buffer.from(need("WORKER_REQUEST_KEY"), "base64").toString("utf8"),
 };
 

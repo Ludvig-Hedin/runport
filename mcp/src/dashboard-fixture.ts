@@ -12,7 +12,7 @@
 //   bun src/dashboard-fixture.ts create <new dir>   (the dir must not exist)
 //   bun src/dashboard-fixture.ts remove <dir>
 // Run with PLATFORM_KEYCHAIN_SERVICE=runport-prod PLATFORM_APPWRITE_ENDPOINT=https://admin.runport.app/v1.
-import { cp, mkdir, readFile, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { AppwriteAdmin } from "./appwrite-admin";
 import { config } from "./config";
@@ -20,7 +20,7 @@ import { railwayApi } from "./railway-api";
 import { consoleSession } from "./sync-dashboard";
 
 const MARKER = "runport-dashboard-fixture-v1";
-type State = { marker: string; slug: string; dir: string; appwriteProjectId?: string; railwayProjectId?: string; workspaceId: string };
+type State = { marker: string; slug: string; dir: string; appwriteProjectId?: string; railwayProjectId?: string; workspaceId: string; files?: string[] };
 
 const [command, dirArg] = process.argv.slice(2);
 if (!dirArg || (command !== "create" && command !== "remove")) throw new Error("Usage: bun src/dashboard-fixture.ts create|remove <dir>");
@@ -52,8 +52,12 @@ if (command === "remove") {
       await railwayApi("mutation($id: String!) { projectDelete(id: $id) }", { id: state.railwayProjectId });
     } else if (p) console.warn(`Kept Railway project ${state.railwayProjectId}: it does not look like this fixture.`);
   }
-  // Only what create made: the app copy, the registry and the state file, then the now-empty folder.
-  await rm(join(dir, state.slug), { recursive: true, force: true });
+  // Only the files create recorded making, then folders that are left empty.
+  // Anything added later stays.
+  const made = (state.files ?? []).map((f) => join(dir, f)).filter((f) => f.startsWith(`${dir}/`));
+  for (const f of made) await unlink(f).catch(() => {});
+  const dirs = [...new Set(made.flatMap((f) => { const out: string[] = []; let d = f; while ((d = d.slice(0, d.lastIndexOf("/"))) && d.startsWith(dir) && d !== dir) out.push(d); return out; }))];
+  for (const d of dirs.sort((a, b) => b.length - a.length)) await rmdir(d).catch(() => {});
   await unlink(join(dir, ".platform.json")).catch(() => {});
   await unlink(stateFile);
   await rmdir(dir).catch(() => console.warn(`Kept ${dir}: it has files the fixture did not make.`));
@@ -135,7 +139,19 @@ for (const args of [["link", "--project", projectId, "--environment", environmen
 }
 console.log(`railway fixture deploying at https://${domain.serviceDomainCreate.domain}`);
 
-// 3. A registry with only the fixture, for sync-dashboard's extra list.
+// Record every file this run made, so remove deletes exactly those.
+async function walk(d: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const e of await readdir(d, { withFileTypes: true })) {
+    const full = join(d, e.name);
+    if (e.isDirectory()) out.push(...(await walk(full)));
+    else out.push(full.slice(dir.length + 1));
+  }
+  return out;
+}
+await record({ files: await walk(folder) });
+
+// 3. A registry with only the fixture, for the testbed's sync.
 await writeFile(join(dir, ".platform.json"), `${JSON.stringify({ apps: [{
   slug, name: `Fixture ${slug.slice(4)}`, projectId: slug, createdByPlatform: true, folder, port: 3199, repoUrl: null, git: "github", createdAt: new Date().toISOString(),
 }] }, null, 2)}\n`);

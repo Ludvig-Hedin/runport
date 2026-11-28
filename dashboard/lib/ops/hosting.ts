@@ -37,7 +37,13 @@ export function hostingStatus(list: Deployment[]): HostingStatus {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export type StopOptions = { tries?: number; delayMs?: number; drainMs?: number };
+export type StopOptions = {
+  tries?: number;
+  delayMs?: number;
+  drainMs?: number;
+  /** Called with the serving deployment before anything is stopped, so it can be saved first. */
+  beforeStop?: (serving: Deployment | null) => Promise<void>;
+};
 
 /**
  * Stops the hosting completely: cancels anything queued, building or
@@ -48,6 +54,7 @@ export type StopOptions = { tries?: number; delayMs?: number; drainMs?: number }
  */
 export async function stopHosting(gql: Gql, pins: Pins, opts: StopOptions = {}): Promise<Deployment | null> {
   let paused: Deployment | null = null;
+  let saved = false;
   for (let i = 0; i < (opts.tries ?? 20); i++) {
     const list = await deployments(gql, pins);
     const serving = list.filter(isServing);
@@ -60,6 +67,11 @@ export async function stopHosting(gql: Gql, pins: Pins, opts: StopOptions = {}):
       continue;
     }
     paused ??= serving[0] ?? null;
+    if (!saved) {
+      // Save what was serving before touching anything, so a crash here can never lose it.
+      await opts.beforeStop?.(paused);
+      saved = true;
+    }
     for (const d of starting) await gql(`mutation($id: String!) { deploymentCancel(id: $id) }`, { id: d.id }).catch(() => {});
     for (const d of serving) {
       if (d.status === "SLEEPING") await gql(`mutation($id: String!) { deploymentRemove(id: $id) }`, { id: d.id });

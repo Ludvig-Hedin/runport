@@ -261,7 +261,12 @@
 .db-app-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+}
+.db-app-soon {
+  color: var(--ink3);
+  font-size: 13px;
 }
 
 /* Desktop: one aligned line per app. */

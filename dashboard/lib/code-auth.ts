@@ -1,9 +1,8 @@
 "use server";
 
 import { redirect } from "next/navigation";
-import { AppwriteException, ID } from "node-appwrite";
-import { createAdminClient } from "./appwrite";
-import { INVALID_EMAIL, TOO_MANY_ATTEMPTS, friendlyError, isEmail } from "./auth-errors";
+import { publicApi } from "./appwrite";
+import { INVALID_EMAIL, TOO_MANY_ATTEMPTS, isEmail } from "./auth-errors";
 import {
   clearCodeAttempts,
   clearPendingLogin,
@@ -30,11 +29,11 @@ async function sendCode(email: string): Promise<CodeState> {
   // screen and no code is sent.
   if (!isOwnerEmail(email)) redirect(`/no-access?email=${encodeURIComponent(email)}`);
   try {
-    const { account } = createAdminClient();
-    const token = await account.createEmailToken({ userId: ID.unique(), email });
+    // Appwrite's public endpoint, with no key: the dashboard holds none.
+    const token = await publicApi.sendEmailCode(email);
     await savePendingLogin({ userId: token.userId, email, expire: Date.parse(token.expire) });
-  } catch (error) {
-    return { step: "email", email, error: friendlyError(error, "Could not send the code.") };
+  } catch {
+    return { step: "email", email, error: "Could not send the code. Try again in a moment." };
   }
   return { step: "code", email };
 }
@@ -57,14 +56,13 @@ async function verifyCode(input: string): Promise<CodeState> {
   if (!takeCodeAttempt(pending.userId)) return { ...state, error: TOO_MANY_ATTEMPTS };
   if (!take(`checkCode:ip:${await clientIp()}`, ...LIMITS.checkCode.ip)) return { ...state, error: TOO_MANY_ATTEMPTS };
   try {
-    const { account } = createAdminClient();
-    await setSessionCookie(await account.createSession({ userId: pending.userId, secret: code }));
+    await setSessionCookie(await publicApi.createSession(pending.userId, code));
   } catch (error) {
     // Appwrite answers the same for a wrong and an expired code.
-    if (error instanceof AppwriteException && error.type === "user_invalid_token") {
+    if ((error as { type?: string }).type === "user_invalid_token") {
       return { ...state, error: Date.now() > pending.expire ? EXPIRED_CODE : WRONG_CODE };
     }
-    return { ...state, error: friendlyError(error, "Could not sign in.") };
+    return { ...state, error: "Could not sign in. Try again." };
   }
   clearCodeAttempts(pending.userId);
   await clearPendingLogin();

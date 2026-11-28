@@ -1,11 +1,10 @@
 "use client";
 
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppRow } from "@/lib/server/overview";
 import type { AppStatus } from "@/lib/server/status";
 import { ask, follow } from "./requests";
-import { DeleteSheet } from "./delete-sheet";
 import { ago, exactTime, money } from "./format";
 import { Toast, useToast } from "./toast";
 
@@ -26,29 +25,6 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
   const [rows, setRows] = useState(initialRows);
   const [busy, setBusy] = useState<Busy>(null);
   const [rowError, setRowError] = useState<{ slug: string; message: string } | null>(null);
-  // The delete sheet lives in the address (?delete=<slug>), so the phone's
-  // back gesture closes it through the router like any other page.
-  const params = useSearchParams();
-  const pathname = usePathname();
-  const wanted = params.get("delete");
-  const [deleting, setDeleting] = useState<AppRow | null>(null);
-  const openedHere = useRef(false);
-  useEffect(() => {
-    if (!wanted) return;
-    const row = rows.find((r) => r.slug === wanted);
-    if (row) setDeleting(row);
-  }, [wanted, rows]);
-  const openDelete = (row: AppRow) => {
-    openedHere.current = true;
-    setDeleting(row);
-    // Native pushState: Next.js updates useSearchParams without refetching the page.
-    window.history.pushState(null, "", `${pathname}?delete=${encodeURIComponent(row.slug)}`);
-  };
-  const requestClose = useCallback(() => {
-    if (openedHere.current) window.history.back();
-    else window.history.replaceState(null, "", pathname);
-    openedHere.current = false;
-  }, [pathname]);
   const toast = useToast();
   const polls = useRef(0);
 
@@ -72,7 +48,7 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
     setBusy({ slug: row.slug, action });
     setRowError(null);
     try {
-      await follow(await ask(row.slug, action), undefined, 3 * 60 * 1000);
+      await follow(await ask(row.slug, action));
       setStatus(row.slug, action === "pause" ? "paused" : "deploying");
       polls.current = 0;
       toast.show(action === "pause" ? `${row.name} is paused.` : `${row.name} is starting.`);
@@ -82,19 +58,6 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
       setBusy(null);
     }
   }
-
-  const onDeleted = useCallback(
-    (row: AppRow, backup: string) => {
-      setRows((all) => all.filter((r) => r.slug !== row.slug));
-      openedHere.current = false;
-      window.history.replaceState(null, "", pathname);
-      toast.show(`${row.name} is deleted. Backup: ${backup}`, 6000);
-      router.refresh();
-    },
-    [router, toast, pathname],
-  );
-
-  const closeSheet = useCallback(() => setDeleting(null), []);
 
   if (rows.length === 0) {
     return (
@@ -201,26 +164,18 @@ export function AppListClient({ initialRows, now }: { initialRows: AppRow[]; now
                     {mine ? "Pausing…" : "Pause"}
                   </button>
                 )}
-                {row.problem && !row.deleting ? null : (
-                  <button type="button" className="db-btn db-btn-sm db-btn-ghost-danger" disabled={!!busy} onClick={() => openDelete(row)}>
-                    {row.deleting ? "Finish delete" : "Delete"}
-                  </button>
-                )}
+                {/* Delete is not part of this release. */}
+                <button type="button" className="db-btn db-btn-sm db-btn-ghost-danger" disabled aria-describedby={`soon-${row.slug}`}>
+                  Delete
+                </button>
+                <span id={`soon-${row.slug}`} className="db-app-soon">
+                  Delete is coming soon
+                </span>
               </div>
             </li>
           );
         })}
       </ul>
-      {deleting ? (
-        <DeleteSheet
-          key={deleting.slug}
-          row={deleting}
-          visible={wanted === deleting.slug}
-          onRequestClose={requestClose}
-          onClosed={closeSheet}
-          onDeleted={onDeleted}
-        />
-      ) : null}
       <Toast state={toast} />
     </>
   );

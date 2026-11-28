@@ -1,7 +1,9 @@
 // Creates the database and tables from lib/schema.ts. Safe to run again.
-// The tables and the backup bucket are private to the server key.
+// Dashboard tables are readable (requests also creatable) only by the owner's
+// own account, OWNER_USER_ID; ops tables only by keys. With SETUP_KEY_STDIN=1
+// the setup key is read from stdin, so it never sits in this process's environment.
 
-import { AppwriteException, Client, Storage, TablesDB } from "node-appwrite";
+import { AppwriteException, Client, TablesDB } from "node-appwrite";
 import { DATABASE_ID, OPS_TABLES, TABLES as DASHBOARD_TABLES, type ColumnSpec } from "../lib/schema";
 
 // SETUP_SCHEMA=ops sets up the private ops project; otherwise the dashboard.
@@ -14,10 +16,12 @@ function env(name: string): string {
   return value;
 }
 
-const client = new Client()
-  .setEndpoint(env("APPWRITE_ENDPOINT"))
-  .setProject(env("APPWRITE_PROJECT_ID"))
-  .setKey(env("APPWRITE_API_KEY"));
+const key = process.env.SETUP_KEY_STDIN === "1" ? (await (async () => { let t = ""; for await (const chunk of process.stdin) t += chunk; return t; })()).trim() : env("APPWRITE_API_KEY");
+if (!key) throw new Error("No setup key given.");
+const ownerId = OPS ? null : env("OWNER_USER_ID");
+if (ownerId && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,35}$/.test(ownerId)) throw new Error("OWNER_USER_ID is not a valid id.");
+
+const client = new Client().setEndpoint(env("APPWRITE_ENDPOINT")).setProject(env("APPWRITE_PROJECT_ID")).setKey(key);
 const tables = new TablesDB(client);
 
 const isNotFound = (error: unknown) => error instanceof AppwriteException && error.code === 404;
@@ -49,15 +53,13 @@ async function main(): Promise<void> {
 
   for (const table of TABLES) {
     const ids = { databaseId: DATABASE_ID, tableId: table.id };
+    const permissions = !ownerId || !table.owner ? [] : table.owner === "read" ? [`read("user:${ownerId}")`] : [`read("user:${ownerId}")`, `create("user:${ownerId}")`];
     if (!(await exists(() => tables.getTable(ids)))) {
-      await tables.createTable({
-        ...ids,
-        name: table.name,
-        // Only the server reads and writes the dashboard's tables.
-        permissions: [],
-        rowSecurity: false,
-      });
+      await tables.createTable({ ...ids, name: table.name, permissions, rowSecurity: false });
       console.log(`created table ${table.id}`);
+    } else {
+      // Enforce the permissions on every run, so an older table cannot keep wider access.
+      await tables.updateTable({ ...ids, name: table.name, permissions, rowSecurity: false });
     }
     for (const column of table.columns) {
       if (!(await exists(() => tables.getColumn({ ...ids, key: column.key })))) {
@@ -65,13 +67,6 @@ async function main(): Promise<void> {
         console.log(`created column ${table.id}.${column.key}`);
       }
     }
-  }
-  // Private bucket for the backup taken before an app is deleted. No one
-  // but the server key can read it.
-  const storage = new Storage(client);
-  if (OPS && !(await exists(() => storage.getBucket({ bucketId: "app-backups" })))) {
-    await storage.createBucket({ bucketId: "app-backups", name: "App backups", permissions: [], fileSecurity: false, encryption: true, antivirus: false });
-    console.log("created bucket app-backups");
   }
   console.log("setup done");
 }

@@ -1,0 +1,1 @@
+{ "name": "dashboard-testbed-sink", "private": true, "scripts": { "start": "bun sink.ts" } }

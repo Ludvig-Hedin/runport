@@ -1,8 +1,7 @@
-import { runDelete, isActive } from "../ops/delete-flow";
 import { SafeError, safeMessage } from "../ops/errors";
 import { checkRequest, type JwtUser, type RequestRow } from "../ops/request-auth";
 import { billingPeriod, costByProject, lastBackup, PLATFORM_PROJECTS, platformServiceUp, workspaceProjects } from "./railway";
-import { deleteDeps, deleteRecordFor, inventory, pauseApp, resolveApps, resumeApp, verifiedApp, type WorkerEnv } from "./ops";
+import { pauseApp, resolveApps, resumeApp, verifiedApp, withAppLock, type WorkerEnv } from "./ops";
 import { q, rows } from "./rows";
 
 // The worker's two jobs: keep the dashboard's status tables fresh, and carry
@@ -47,16 +46,13 @@ export async function refreshStatus(env: WorkerEnv): Promise<void> {
   const known = new Set<string>();
   for (const app of apps) {
     known.add(app.pins.slug);
-    const record = app.problem ? null : await deleteRecordFor(env, app).catch(() => null);
-    if (record?.state === "done") continue;
-    const deleting = !!record && isActive(record.state);
     await appTable.upsert(app.pins.slug, {
       slug: app.pins.slug,
       name: app.pins.name,
       url: app.url,
-      status: deleting ? "unverified" : app.status,
-      problem: app.problem ?? (deleting ? (record!.state === "stuck" ? "A delete could not undo itself. The app stays stopped." : "A delete is running or stopped partway.") : null),
-      deleting: deleting ? "1" : "",
+      status: app.status,
+      problem: app.problem,
+      deleting: "",
       lastDeployAt: app.lastDeployAt,
       costUsd: cost ? String(cost.get(app.pins.railwayProjectId) ?? 0) : null,
       repoUrl: app.pins.repoUrl,
@@ -90,6 +86,8 @@ export async function handleRequests(env: WorkerEnv): Promise<number> {
   const queued = await table.list([q.equal("state", ["queued"]), q.asc("createdAtMs"), q.limit(5)]);
   for (const r of queued) {
     const row = r as unknown as RequestRow;
+    // Claim the request in the private project first: only one worker instance runs it.
+    if (!(await rows(env.ops, "request_claims").create(row.$id, { claimedAtMs: String(Date.now()) }))) continue;
     const verdict = await checkRequest(row, {
       privateKeyPem: env.requestKey,
       verifyJwt: jwtChecker(env),
@@ -104,22 +102,12 @@ export async function handleRequests(env: WorkerEnv): Promise<number> {
     const set = (data: Record<string, unknown>) => table.update(row.$id, { ...data, updatedAtMs: String(Date.now()) });
     try {
       const app = await verifiedApp(env, ask.slug);
-      if (ask.action === "inventory") {
-        await set({ state: "done", result: JSON.stringify(await inventory(env, app)) });
-      } else if (ask.action === "pause") {
-        await pauseApp(env, app);
-        await set({ state: "done" });
-      } else if (ask.action === "resume") {
-        await resumeApp(env, app);
-        await set({ state: "done" });
-      } else if (ask.action === "delete") {
-        const name = ask.confirm ?? "";
-        if (name.trim().toLowerCase() !== app.pins.name.trim().toLowerCase()) throw new SafeError(`Type ${app.pins.name} to confirm.`);
-        const record = await runDelete(app.pins.railwayProjectId, app.pins.slug, deleteDeps(env, app), (step) => {
-          if (step !== "done") void set({ step });
-        });
-        await set({ state: "done", step: "done", result: JSON.stringify({ backup: record.backupName ?? "", counts: record.counts ?? null }) });
-      }
+      await withAppLock(env, app.pins.slug, async () => {
+        if (ask.action === "pause") await pauseApp(env, app);
+        else if (ask.action === "resume") await resumeApp(env, app);
+        else throw new SafeError("Unknown action.");
+      });
+      await set({ state: "done" });
     } catch (error) {
       await set({ state: "failed", error: safeMessage(error) });
     }

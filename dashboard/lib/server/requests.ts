@@ -1,6 +1,6 @@
 import "server-only";
 import { cookies } from "next/headers";
-import { config, createAdminClient, sessionCookieName } from "@/lib/appwrite";
+import { config, createSessionClient, sessionCookieName } from "@/lib/appwrite";
 import { randomUUID } from "node:crypto";
 import type { Action, SealedRequest } from "@/lib/ops/request-auth";
 import { seal } from "@/lib/ops/sealed";
@@ -30,10 +30,11 @@ function workerPublicKey(): string {
   return Buffer.from(b64, "base64").toString("utf8");
 }
 
-export async function createRequest(slug: string, action: Action, ownerUserId: string, confirm?: string): Promise<string> {
-  const payload: SealedRequest = { jwt: await ownerJwt(), slug, action, confirm: confirm ?? null, ownerUserId, createdAtMs: Date.now() };
+export async function createRequest(slug: string, action: Action, ownerUserId: string): Promise<string> {
+  const payload: SealedRequest = { jwt: await ownerJwt(), slug, action, confirm: null, ownerUserId, createdAtMs: Date.now() };
   const id = randomUUID().replace(/-/g, "");
-  const { tables } = createAdminClient();
+  // As the signed-in owner: these tables are readable only by the owner's account.
+  const { tables } = await createSessionClient();
   const now = String(Date.now());
   await tables.createRow({
     databaseId: DATABASE_ID,
@@ -49,7 +50,8 @@ export type RequestView = { state: string; step: string | null; error: string | 
 
 export async function readRequest(id: string): Promise<RequestView | null> {
   if (!/^[0-9a-f]{32}$/.test(id)) return null;
-  const { tables } = createAdminClient();
+  // As the signed-in owner: these tables are readable only by the owner's account.
+  const { tables } = await createSessionClient();
   try {
     const r = await tables.getRow({ databaseId: DATABASE_ID, tableId: "requests", rowId: id });
     let result: unknown = null;

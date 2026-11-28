@@ -114,3 +114,23 @@ test("resume never starts another image when the paused one is gone or belongs e
   await expect(resumeHosting(rw.gql, pins, "old-1")).rejects.toThrow("can no longer be found");
   expect(rw.calls.filter((c) => c.startsWith("redeploy"))).toEqual([]);
 });
+
+test("the serving version is saved before anything is stopped", async () => {
+  const rw = fakeRailway([dep("d3", "BUILDING"), dep("d1", "SUCCESS")]);
+  const order: string[] = [];
+  const spy: Gql = async (q, v) => {
+    if (q.startsWith("mutation")) order.push(q.includes("Cancel") ? "cancel" : "stop");
+    return rw.gql(q, v);
+  };
+  await stopHosting(spy, pins, { delayMs: 0, beforeStop: async (d) => void order.push(`save:${d?.id}`) });
+  expect(order).toEqual(["save:d1", "cancel", "stop"]);
+});
+
+test("an older version serving while a newer one builds: pause stops both and resume brings back the older one", async () => {
+  const rw = fakeRailway([dep("d3", "BUILDING"), dep("d1", "SUCCESS")]);
+  expect(hostingStatus(rw.list)).toBe("deploying");
+  const paused = await stopHosting(rw.gql, pins, { delayMs: 0 });
+  expect(paused?.id).toBe("d1");
+  await resumeHosting(rw.gql, pins, paused!.id);
+  expect(rw.calls).toEqual(["cancel:d3", "stop:d1", "redeploy:d1"]);
+});

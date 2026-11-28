@@ -29,9 +29,16 @@ for (const [what, pattern] of [
   ["the worker's keys", /RUNPORT_APP_KEYS|OPS_KEY|DASHBOARD_WORKER_KEY|WORKER_REQUEST_KEY|privateDecrypt|unseal/],
   ["the worker's modules", /lib\/worker|worker\/main|lib\/ops\/(delete-flow|hosting|backup|restore)/],
   ["project-level Appwrite writes", /\/project\/(services|keys)|"\/project"/],
+  ["any Appwrite key", /APPWRITE_API_KEY|setKey\(|createAdminClient|X-Appwrite-Key/],
 ] as const) {
   test(`public code never touches ${what}`, () => {
     const hits = sources.filter((f) => pattern.test(readFileSync(f, "utf8"))).map((f) => relative(root, f));
     expect(hits).toEqual([]);
   });
 }
+
+test("the worker has no delete code in this release", () => {
+  const worker = [...files("lib/worker"), ...files("worker"), ...files("lib/ops")].filter((f) => /\.ts$/.test(f));
+  const hits = worker.filter((f) => /deleteRailwayProject|projectDelete|DELETE", "\/project"|runDelete|deleteDeps/.test(readFileSync(f, "utf8"))).map((f) => relative(root, f));
+  expect(hits).toEqual([]);
+});

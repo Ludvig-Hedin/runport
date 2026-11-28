@@ -5,16 +5,17 @@ import { unseal } from "./sealed";
 // Who may ask the private worker to act. The public dashboard writes a request
 // row whose `sealed` field holds, encrypted to the worker's public key, a
 // short-lived Appwrite JWT made from the owner's own signed-in session plus
-// the exact slug, action and confirmation. The dashboard's key cannot make
-// such a JWT (no users.* scope, and no way to sign in without the emailed
-// code), cannot read the JWT inside a sealed request, and cannot change what a
-// request asks for. The worker opens the seal, checks that the visible fields
+// the exact slug and action. The public dashboard holds no Appwrite key, so it
+// cannot make such a JWT for anyone; and whoever can read or write the
+// request rows cannot read the JWT inside a sealed request or change what it
+// asks for. The worker opens the seal, checks that the visible fields
 // match it, checks the JWT with Appwrite and the owner list, and records the
 // JWT as used in its private project, so each proof works once.
 // Pure, so tested in test/request-auth.test.ts.
 
-export type Action = "pause" | "resume" | "delete" | "inventory";
-export const ACTIONS: Action[] = ["pause", "resume", "delete", "inventory"];
+/** Delete is not part of this release (it lives on the dashboard-app-delete branch). */
+export type Action = "pause" | "resume";
+export const ACTIONS: Action[] = ["pause", "resume"];
 
 export type RequestRow = { $id: string; slug: string; action: string; sealed?: string | null; ownerUserId: string };
 export type SealedRequest = { jwt: string; slug: string; action: Action; confirm: string | null; ownerUserId: string; createdAtMs: number };

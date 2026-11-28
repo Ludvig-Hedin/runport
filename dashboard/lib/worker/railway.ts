@@ -158,19 +158,3 @@ export async function lastBackup(gql: Gql, projects: RailwayProject[]): Promise<
   }
   return null;
 }
-
-/** Deletes a Railway project and confirms it is gone. An access error throws, never looks like "gone". */
-export async function deleteRailwayProject(gql: Gql, workspaceId: string, projectId: string): Promise<void> {
-  const exists = async () =>
-    (await gql<{ workspace: { projects: { edges: { node: { id: string } }[] } } }>(
-      `query($w: String!) { workspace(workspaceId: $w) { projects { edges { node { id } } } } }`,
-      { w: workspaceId },
-    )).workspace.projects.edges.some((e) => e.node.id === projectId);
-  if (!(await exists())) return;
-  await gql(`mutation($id: String!) { projectDelete(id: $id) }`, { id: projectId });
-  for (let i = 0; i < 10; i++) {
-    if (!(await exists())) return;
-    await new Promise((r) => setTimeout(r, 2000));
-  }
-  throw new RailwayError("Railway did not confirm the hosting was removed.");
-}

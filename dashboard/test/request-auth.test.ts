@@ -71,3 +71,8 @@ test("old requests, unknown actions and odd slugs are refused", async () => {
 test("an empty owner list lets nobody act", async () => {
   expect((await checkRequest(row(payload()), { ...checks(), owners: "" })).ok).toBe(false);
 });
+
+test("delete is refused: it is not part of this release", async () => {
+  const r = await checkRequest(row(payload({ action: "delete" as never })), checks());
+  expect(r).toEqual({ ok: false, reason: "Unknown action." });
+});
