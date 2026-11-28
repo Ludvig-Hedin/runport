@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { type AppwriteApi } from "../ops/appwrite-rest";
 import { SafeError } from "../ops/errors";
 import { type Gql, deployments, hostingStatus, type HostingStatus, isServing, type Pins, resumeHosting, stopHosting, waitUntilServing } from "../ops/hosting";
@@ -125,24 +125,25 @@ export async function withAppLock<T>(env: WorkerEnv, slug: string, fn: () => Pro
       const held = await locks.get(slug);
       if (held && Number(held.until) > Date.now()) throw new SafeError(BUSY);
       if (held) {
-        // One takeover row per expired holder: only its creator may clear the
-        // lock. A takeover row left by a worker that stopped expires too.
-        takeover = `t-${String(held.owner || held.until).slice(0, 30)}`;
-        if (!(await locks.create(takeover, { slug, owner, until: until() }))) {
-          const other = await locks.get(takeover);
-          if (other && Number(other.until) > Date.now()) {
-            takeover = null;
-            throw new SafeError(BUSY);
-          }
-          await locks.remove(takeover);
-          if (!(await locks.create(takeover, { slug, owner, until: until() }))) {
-            takeover = null;
-            throw new SafeError(BUSY);
+        // One takeover row per expired lock (its holder and expiry): only the
+        // worker that atomically creates it may clear that lock. Takeover rows
+        // are never deleted by anyone but their creator; if a creator stopped
+        // and its row expired, the next worker uses the next numbered row.
+        const base = createHash("sha256").update(`${String(held.owner)}|${String(held.until)}`).digest("hex").slice(0, 24);
+        for (let k = 0; k < 5 && !takeover; k++) {
+          const id = `t-${base}-${k}`;
+          if (await locks.create(id, { slug, owner, until: until() })) takeover = id;
+          else {
+            const other = await locks.get(id);
+            if (other && Number(other.until) > Date.now()) throw new SafeError(BUSY);
           }
         }
+        if (!takeover) throw new SafeError(BUSY);
         const again = await locks.get(slug);
         if (again && again.owner === held.owner && again.until === held.until) await locks.remove(slug);
       }
+      // Taking the lock is one atomic create: even if two workers got this far,
+      // only one of them holds it.
       if (!(await take())) throw new SafeError(BUSY);
     }
   } catch (error) {

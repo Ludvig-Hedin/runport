@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import type { Deployment, Gql } from "../lib/ops/hosting";
 import { seal } from "../lib/ops/sealed";
 import { ACT_DEADLINE_MS, CLAIM_TTL_MS, handleRequests, recoverStranded, refreshStatus, STRANDED_MS } from "../lib/worker/jobs";
@@ -209,10 +209,13 @@ test("two workers taking over the same expired lock: only one gets it", async ()
 
 test("a takeover row left by a stopped worker expires and does not block the app forever", async () => {
   const w = world();
-  w.ops.table("app_locks").set("fixture", { $id: "fixture", slug: "fixture", owner: "dead", until: String(realNow() - 1000) });
-  w.ops.table("app_locks").set("t-dead", { $id: "t-dead", slug: "fixture", owner: "crashed", until: String(realNow() - 1000) });
+  const until = String(realNow() - 1000);
+  w.ops.table("app_locks").set("fixture", { $id: "fixture", slug: "fixture", owner: "dead", until });
+  const base = createHash("sha256").update(`dead|${until}`).digest("hex").slice(0, 24);
+  w.ops.table("app_locks").set(`t-${base}-0`, { $id: `t-${base}-0`, slug: "fixture", owner: "crashed", until: String(realNow() - 1000) });
   let ran = false;
   await withAppLock(w.env, "fixture", async () => void (ran = true));
   expect(ran).toBe(true);
-  expect(w.ops.rows("app_locks")).toEqual([]);
+  // The dead worker's takeover row is left as it was; the lock itself is free.
+  expect(w.ops.rows("app_locks").map((r) => r.$id)).toEqual([`t-${base}-0`]);
 });
